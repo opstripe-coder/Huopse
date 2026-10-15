@@ -1353,8 +1353,9 @@ async def bc_send(message: Message, state: FSMContext):
 
 
 # ==================== MAIN ====================
-async def main():
-    await db.init_db()
+def main():
+    asyncio.run(db.init_db())
+
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
@@ -1362,11 +1363,13 @@ async def main():
     WEBHOOK_URL = os.getenv("WEBHOOK_URL", "")
     PORT = int(os.getenv("PORT", 8080))
 
-    await bot.set_webhook(f"{WEBHOOK_URL}/webhook")
-    print(f"🚀 Bot started on webhook: {WEBHOOK_URL}/webhook")
-
     from aiohttp import web
     from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+
+    async def set_webhook_on_start():
+        await bot.set_webhook(f"{WEBHOOK_URL}/webhook")
+        print(f"🚀 Bot started on webhook: {WEBHOOK_URL}/webhook")
+        await bot.session.close()
 
     app = web.Application()
     handler = SimpleRequestHandler(dispatcher=dp, bot=bot)
@@ -1379,8 +1382,11 @@ async def main():
     app.router.add_get("/", health)
     app.router.add_get("/health", health)
 
+    asyncio.run(set_webhook_on_start())
+
+    print(f"🌐 Server starting on port {PORT}")
     web.run_app(app, host="0.0.0.0", port=PORT)
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
