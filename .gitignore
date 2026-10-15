@@ -1,0 +1,6 @@
+env.txt
+*.db
+shop.db
+__pycache__/
+*.pyc
+.env
