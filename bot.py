@@ -661,9 +661,8 @@ async def payment_settings(message: Message, state: FSMContext):
     await state.clear()
     upi_id = get_cached("upi_id", UPI_ID)
     upi_name = get_cached("upi_name", UPI_NAME)
-    qr_set = "✅ Set" if get_cached("qr_image",
-
-        desc = get_cached("payment_description", "") or "—"
+    qr_set = "✅ Set" if get_cached("qr_image", QR_IMAGE) else "❌ Not set"
+    desc = get_cached("payment_description", "") or "—"
     await message.answer(f"💳 <b>Payment Settings</b>\n\nUPI ID: <code>{upi_id}</code>\nName: {upi_name}\nQR: {qr_set}\nDescription: {desc}", reply_markup=payment_settings_kb(), parse_mode="HTML")
 
 @router.callback_query(F.data == "set_upi_id")
