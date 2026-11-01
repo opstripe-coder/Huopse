@@ -1389,6 +1389,16 @@ async def adm_list_cb(call: CallbackQuery):
     await call.message.answer("👑 <b>Admins List</b>\n\n" + "\n".join(lines), parse_mode="HTML")
     await call.answer()
 
+@router.message(Command("testprotect"))
+async def test_protect(message: Message):
+    await message.answer_photo(
+        photo="https://picsum.photos/400/400",
+        caption="🔒 YE PHOTO PROTECTED HAI. AGAR ISME FORWARD AA RAHA HAI TOH TELEGRAM KA ISSUE HAI.",
+        protect_content=True
+    )
+    await message.answer("✅ Test message bheja gaya. Ab is photo ko forward karne ki koshish karo.")
+
+
 async def main():
     await db.init_db()
     await load_cache()
