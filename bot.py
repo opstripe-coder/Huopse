@@ -250,7 +250,10 @@ async def cmd_start(message: Message, state: FSMContext):
             reply_markup=admin_menu_kb(), parse_mode="HTML"
         )
         return
-    wc = get_cached("welcome_text", "Welcome!").replace("{name}", u.first_name)
+
+    invisible = "​" 
+
+    wc = get_cached("welcome_text", "Welcome!").replace("{name}", u.first_name) + "\n" + invisible
     wv = get_cached("welcome_video", "")
     wi = get_cached("welcome_image", WELCOME_IMAGE)
     sent = None
@@ -265,15 +268,17 @@ async def cmd_start(message: Message, state: FSMContext):
         except Exception:
             pass
     if not sent:
-        sent = await message.answer(wc, parse_mode="HTML")
+        sent = await message.answer(wc, parse_mode="HTML", protect_content=True) 
     schedule_delete(sent)
-    g = get_cached("greeting_text", DEFAULT_GREETING).replace("{name}", u.first_name)
+    
+    g = get_cached("greeting_text", DEFAULT_GREETING).replace("{name}", u.first_name) + "\n" + invisible
     vs = await db.get_videos()
     if vs:
-        await message.answer(g, reply_markup=videos_list_kb(vs), parse_mode="HTML")
+        await message.answer(g, reply_markup=videos_list_kb(vs), parse_mode="HTML", protect_content=True)
     else:
-        await message.answer(g, parse_mode="HTML")
-    await message.answer("​", reply_markup=user_menu())
+        await message.answer(g, parse_mode="HTML", protect_content=True)
+        
+    await message.answer(invisible, reply_markup=user_menu(), protect_content=True)
 
 @router.message(Command("admin"))
 async def cmd_admin(message: Message, state: FSMContext):
