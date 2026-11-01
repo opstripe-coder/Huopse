@@ -10,8 +10,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     Message, CallbackQuery, Update,
     InlineKeyboardMarkup, InlineKeyboardButton,
-    ReplyKeyboardMarkup, KeyboardButton,
-    InputMediaPhoto, InputMediaVideo
+    ReplyKeyboardMarkup, KeyboardButton
 )
 from config import (
     BOT_TOKEN, ADMIN_ID, UPI_ID, UPI_NAME, QR_IMAGE, WELCOME_IMAGE,
@@ -358,22 +357,22 @@ async def view_video(call: CallbackQuery):
         demos = json.loads(demos_json) if demos_json else []
     except Exception:
         demos = []
+    
+    # FIX: Demo ab InputMedia se nahi, direct send honge taaki protect_content lazmi lage
     if demos:
-        media = []
+        refs = demo_msg_refs.setdefault((call.from_user.id, vid), [])
         for d in demos[:10]:
-            if d["type"] == "photo":
-                media.append(InputMediaPhoto(media=d["file_id"]))
-            elif d["type"] == "video":
-                media.append(InputMediaVideo(media=d["file_id"]))
-        if media:
             try:
-                sent_album = await call.message.answer_media_group(media=media, protect_content=True)
-                refs = demo_msg_refs.setdefault((call.from_user.id, vid), [])
-                for m in sent_album:
-                    refs.append((m.chat.id, m.message_id))
-                    schedule_delete(m)
+                if d["type"] == "photo":
+                    msg = await call.message.answer_photo(photo=d["file_id"], protect_content=True)
+                elif d["type"] == "video":
+                    msg = await call.message.answer_video(video=d["file_id"], protect_content=True)
+                if msg:
+                    refs.append((msg.chat.id, msg.message_id))
+                    schedule_delete(msg)
             except Exception as e:
-                logging.error(f"Demo album failed: {e}")
+                logging.error(f"Demo send failed: {e}")
+
     dur_text = f" | ⏳ {duration}" if duration else ""
     caption = (
         f"🎬 <b>{title}</b>\n\n📝 {desc or 'No description'}\n\n"
@@ -442,6 +441,7 @@ async def buy_video(call: CallbackQuery):
     sent = None
     if qr_image:
         try:
+            # FIX: QR pe protect_content NAHI hai
             sent = await call.message.answer_photo(photo=qr_image, caption=base_text, reply_markup=kb, parse_mode="HTML")
         except Exception as e:
             logging.error(f"QR image failed: {e}")
@@ -661,8 +661,9 @@ async def payment_settings(message: Message, state: FSMContext):
     await state.clear()
     upi_id = get_cached("upi_id", UPI_ID)
     upi_name = get_cached("upi_name", UPI_NAME)
-    qr_set = "✅ Set" if get_cached("qr_image", QR_IMAGE) else "❌ Not set"
-    desc = get_cached("payment_description", "") or "—"
+    qr_set = "✅ Set" if get_cached("qr_image",
+
+        desc = get_cached("payment_description", "") or "—"
     await message.answer(f"💳 <b>Payment Settings</b>\n\nUPI ID: <code>{upi_id}</code>\nName: {upi_name}\nQR: {qr_set}\nDescription: {desc}", reply_markup=payment_settings_kb(), parse_mode="HTML")
 
 @router.callback_query(F.data == "set_upi_id")
@@ -1094,6 +1095,7 @@ async def manage_demos(call: CallbackQuery):
         await call.message.edit_text(f"🖼 <b>Demos for #{vid}</b>\n\nTotal: {len(demos)}", reply_markup=demos_manage_kb(vid), parse_mode="HTML")
     except Exception:
         await call.message.answer(f"🖼 <b>Demos for #{vid}</b>\n\nTotal: {len(demos)}", reply_markup=demos_manage_kb(vid), parse_mode="HTML")
+
 @router.callback_query(F.data.startswith("demoadd_"))
 async def add_demos_start(call: CallbackQuery, state: FSMContext):
     if not is_admin_cached(call.from_user.id):
@@ -1388,16 +1390,6 @@ async def adm_list_cb(call: CallbackQuery):
     lines = [f"{'👑' if a == ADMIN_ID else '👤'} <code>{a}</code>" for a in admins]
     await call.message.answer("👑 <b>Admins List</b>\n\n" + "\n".join(lines), parse_mode="HTML")
     await call.answer()
-
-@router.message(Command("testprotect"))
-async def test_protect(message: Message):
-    await message.answer_photo(
-        photo="https://picsum.photos/400/400",
-        caption="🔒 YE PHOTO PROTECTED HAI. AGAR ISME FORWARD AA RAHA HAI TOH TELEGRAM KA ISSUE HAI.",
-        protect_content=True
-    )
-    await message.answer("✅ Test message bheja gaya. Ab is photo ko forward karne ki koshish karo.")
-
 
 async def main():
     await db.init_db()
