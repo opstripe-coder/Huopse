@@ -392,6 +392,7 @@ async def send_main_content(bot, chat_id, main_type, main_content, title):
 async def buy_video(call: CallbackQuery):
     vid = int(call.data.split("_")[1])
     
+    # Demo messages delete karo
     refs = demo_msg_refs.pop((call.from_user.id, vid), [])
     for chat_id, msg_id in refs:
         try:
@@ -416,14 +417,14 @@ async def buy_video(call: CallbackQuery):
     upi_name = get_cached("upi_name", UPI_NAME)
     description = get_cached("payment_description", "")
     
-    # 🔥 Naya Working API format
+    # 🔥 NAYA AUR FINAL LOGIC (Bina kisi API key ya library ke)
+    import urllib.parse
     safe_upi_name = upi_name.replace(" ", "%20")
     upi_link = f"upi://pay?pa={upi_id}&pn={safe_upi_name}&am={price}&cu=INR"
     
-    # UPI apps ke liye URL encode karna zaroori hai
-    import urllib.parse
+    # Google ka QR API (Ekdum reliable)
     encoded_link = urllib.parse.quote(upi_link, safe="")
-    dynamic_qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=400x400&data={encoded_link}"
+    dynamic_qr_url = f"https://chart.googleapis.com/chart?chs=400x400&cht=qr&chl={encoded_link}&choe=UTF-8"
     
     base_text = (
         f"🧾 <b>Order #{order_id}</b>\n\n🎬 {title}\n💰 Amount: <b>₹{price}</b>\n\n"
