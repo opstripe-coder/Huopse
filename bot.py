@@ -413,7 +413,9 @@ async def buy_video(call: CallbackQuery):
     description = get_cached("payment_description", "")
     
     # 🔥 NAYA LOGIC: Dynamic QR Generate karna UPI ID aur Amount ke saath
-    upi_link = f"upi://pay?pa={upi_id}&pn={upi_name}&am={price}&cu=INR"
+    # UPI Name me space ho to usko %20 me convert karo (UPI apps ke liye zaroori)
+safe_upi_name = upi_name.replace(" ", "%20")
+upi_link = f"upi://pay?pa={upi_id}&pn={safe_upi_name}&am={price}&cu=INR"
     dynamic_qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=400x400&data={upi_link}"
     
     base_text = (
