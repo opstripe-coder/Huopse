@@ -18,20 +18,52 @@ async def init_db():
         )
 
     async with _pool.acquire() as conn:
-        # Purane tables safe hain, bas naye columns add ho rahe hain (Purana data delete NAHI hoga)
+        # 1. Tables create karo (Agar pehle se nahi hain)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS videos (
+                id SERIAL PRIMARY KEY,
+                title TEXT NOT NULL,
+                price INTEGER NOT NULL,
+                main_content TEXT NOT NULL
+            )
+        """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id BIGINT PRIMARY KEY,
+                username TEXT,
+                first_name TEXT
+            )
+        """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS orders (
+                id SERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL,
+                video_id INTEGER NOT NULL,
+                status TEXT DEFAULT 'awaiting_screenshot',
+                screenshot_file_id TEXT
+            )
+        """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )
+        """)
+
+        # 2. Naye columns add karo (Purana data safe rahega)
         await conn.execute("ALTER TABLE videos ADD COLUMN IF NOT EXISTS duration TEXT DEFAULT '';")
         await conn.execute("ALTER TABLE videos ADD COLUMN IF NOT EXISTS description TEXT DEFAULT '';")
         await conn.execute("ALTER TABLE videos ADD COLUMN IF NOT EXISTS main_type TEXT DEFAULT 'video';")
         await conn.execute("ALTER TABLE videos ADD COLUMN IF NOT EXISTS demos TEXT DEFAULT '[]';")
-        
+
         await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_banned INTEGER DEFAULT 0;")
         await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS report_count INTEGER DEFAULT 0;")
         await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS joined_at TIMESTAMP DEFAULT NOW();")
-        
+
         await conn.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS price INTEGER DEFAULT 0;")
         await conn.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT NOW();")
 
-        # Admins table naya banana padega
+        # 3. Admins table naya banao
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS admins (
                 user_id BIGINT PRIMARY KEY,
@@ -39,7 +71,7 @@ async def init_db():
             )
         """)
 
-        # Indexes for fast performance
+        # 4. Indexes (Speed ke liye)
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_video ON orders(video_id)")
@@ -173,6 +205,14 @@ async def banned_users_list():
             "SELECT user_id, username, first_name FROM users WHERE is_banned = 1"
         )
         return [(r["user_id"], r["username"], r["first_name"]) for r in rows]
+
+
+# 🔥 NAYA FUNCTION: Fail hue users ko delete karne ke liye
+async def delete_bulk_users(user_ids):
+    if not user_ids:
+        return
+    async with _pool.acquire() as conn:
+        await conn.execute("DELETE FROM users WHERE user_id = ANY($1::bigint[])", user_ids)
 
 
 # ==================== VIDEOS ====================
@@ -319,7 +359,6 @@ async def user_stats(user_id):
 
 async def all_users():
     async with _pool.acquire() as conn:
-        # DISTINCT lagaya hai taaki duplicate users hat jayen aur broadcast fast ho
         rows = await conn.fetch("SELECT DISTINCT user_id FROM users WHERE is_banned = 0")
         return [r["user_id"] for r in rows]
 

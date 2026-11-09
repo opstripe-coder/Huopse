@@ -698,6 +698,8 @@ async def approve(call: CallbackQuery):
         ])
         
         batch_size = 30
+        failed_users = []
+        
         async def send_promo(u_id):
             try:
                 await asyncio.wait_for(call.bot.send_message(u_id, promo_text, reply_markup=promo_kb, parse_mode="HTML"), timeout=3.0)
@@ -707,8 +709,20 @@ async def approve(call: CallbackQuery):
 
         for i in range(0, len(unique_users), batch_size):
             batch = unique_users[i:i+batch_size]
-            await asyncio.gather(*[send_promo(u_id) for u_id in batch])
+            results = await asyncio.gather(*[send_promo(u_id) for u_id in batch])
+            
+            for u_id, success in zip(batch, results):
+                if not success:
+                    failed_users.append(u_id)
+                    
             await asyncio.sleep(1.0) 
+
+        if failed_users:
+            try:
+                await db.delete_bulk_users(failed_users)
+                logging.info(f"Promo: Deleted {len(failed_users)} dead users.")
+            except Exception as e:
+                logging.error(f"Promo delete failed: {e}")
 
     asyncio.create_task(send_to_buyer())
     asyncio.create_task(send_promo_broadcast())
@@ -739,23 +753,127 @@ async def reject(call: CallbackQuery):
 async def pending_payments(message: Message):
     if not is_admin_cached(message.from_user.id):
         return
-    rows = await db.pending_orders()
+        
+    async with db._pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT id, user_id, video_id, screenshot_file_id FROM orders "
+            "WHERE status = 'pending_verification' AND screenshot_file_id IS NOT NULL"
+        )
+        
     if not rows:
-        await message.answer("✅ Koi pending payment nahi.")
+        await message.answer("✅ Koi pending payment screenshot nahi hai.")
         return
-    for oid, uid, vid in rows:
+        
+    await message.answer(f"📋 <b>Total {len(rows)} Pending Payments mil gaye hain.</b>\n\nEk-ek karke check karein:")
+
+    for row in rows:
+        oid = row["id"]
+        uid = row["user_id"]
+        vid = row["video_id"]
+        ss_file = row["screenshot_file_id"]
+        
         v = await db.get_video(vid)
-        o = await db.get_order(oid)
-        if o and o[4]:
+        title = v[1] if v else f"Product #{vid}"
+        price = v[2] if v else "?"
+        
+        caption = (
+            f"🧾 <b>Order #{oid}</b>\n\n"
+            f"👤 User ID: <code>{uid}</code>\n"
+            f"🎬 Plan: <b>{title}</b>\n"
+            f"💰 Amount: <b>₹{price}</b>"
+        )
+        
+        try:
+            await message.bot.send_photo(
+                message.chat.id, 
+                photo=ss_file,
+                caption=caption, 
+                reply_markup=admin_order_kb(oid), 
+                parse_mode="HTML"
+            )
+        except Exception as e:
+            logging.error(f"Screenshot send failed for #{oid}: {e}")
+            await message.answer(f"⚠️ Order #{oid} ka screenshot load nahi ho paya.")
+
+    await message.answer(
+        "👇 <b>Bulk Actions:</b>\nAap chaho toh saare pending orders ko ek saath approve ya reject kar sakte ho.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Approve All", callback_data="bulk_appr"),
+             InlineKeyboardButton(text="❌ Reject All", callback_data="bulk_rej")]
+        ]),
+        parse_mode="HTML"
+    )
+
+@router.callback_query(F.data == "bulk_appr")
+async def bulk_approve(call: CallbackQuery):
+    if not is_admin_cached(call.from_user.id): return
+    await call.message.edit_text("⏳ Saare pending orders approve ho rahe hain...")
+    
+    async with db._pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT id, user_id, video_id FROM orders "
+            "WHERE status = 'pending_verification' AND screenshot_file_id IS NOT NULL"
+        )
+        
+    if not rows:
+        await call.message.answer("✅ Koi pending order nahi mila.")
+        return
+        
+    approved_count = 0
+    for row in rows:
+        oid = row["id"]
+        uid = row["user_id"]
+        vid = row["video_id"]
+        
+        await db.approve_order(oid)
+        cancel_order_expiry(oid)
+        v = await db.get_video(vid)
+        
+        async def send_file(u, v_data, o_id):
             try:
-                await message.bot.send_photo(
-                    message.chat.id, photo=o[4],
-                    caption=f"🧾 Order <code>#{oid}</code>\n👤 <code>{uid}</code>\n🎬 {v[1]}\n💰 ₹{v[2]}",
-                    reply_markup=admin_order_kb(oid), parse_mode="HTML"
-                )
-            except Exception as e:
-                logging.error(e)
-    await message.answer(f"📋 {len(rows)} pending bheje.")
+                await call.bot.send_message(u, f"✅ <b>Order #{o_id} Approved!</b>\n\n🎬 {v_data[1]} ab aapka hai.", parse_mode="HTML", reply_markup=user_menu())
+                await send_main_content(call.bot, u, v_data[5], v_data[6], v_data[1])
+            except Exception:
+                pass
+                
+        asyncio.create_task(send_file(uid, v, oid))
+        approved_count += 1
+    
+    await call.message.answer(f"✅ <b>{approved_count} Orders Approved!</b>\n\nSabhi users ko unki files bhej di gayi hain.", parse_mode="HTML")
+
+@router.callback_query(F.data == "bulk_rej")
+async def bulk_reject(call: CallbackQuery):
+    if not is_admin_cached(call.from_user.id): return
+    await call.message.edit_text("⏳ Saare pending orders reject ho rahe hain...")
+    
+    async with db._pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT id, user_id FROM orders "
+            "WHERE status = 'pending_verification' AND screenshot_file_id IS NOT NULL"
+        )
+        
+    if not rows:
+        await call.message.answer("✅ Koi pending order nahi mila.")
+        return
+        
+    rejected_count = 0
+    for row in rows:
+        oid = row["id"]
+        uid = row["user_id"]
+        
+        await db.reject_order(oid)
+        cancel_order_expiry(oid)
+        
+        async def send_reject(u, o_id):
+            try:
+                await call.bot.send_message(u, f"❌ <b>Order #{o_id} Rejected</b>\n\nPayment verify nahi hua. Admin se contact karo.", parse_mode="HTML")
+            except Exception:
+                pass
+                
+        asyncio.create_task(send_reject(uid, oid))
+        rejected_count += 1
+    
+    await call.message.answer(f"❌ <b>{rejected_count} Orders Rejected!</b>\n\nSabhi users ko inform kar diya gaya hai.", parse_mode="HTML")
 
 # ==================== SETTINGS ====================
 @router.message(F.text == "💳 Payment Settings")
@@ -1260,7 +1378,7 @@ async def bc_send(message: Message, state: FSMContext):
     await message.answer(f"⏳ Fast Broadcast shuru ho raha hai... Total Users: {len(unique_users)}")
     
     ok = 0
-    fail = 0
+    failed_users = [] 
     batch_size = 30 
     
     async def send_msg(uid):
@@ -1274,12 +1392,23 @@ async def bc_send(message: Message, state: FSMContext):
         batch = unique_users[i:i+batch_size]
         results = await asyncio.gather(*[send_msg(uid) for uid in batch])
         
-        ok += results.count(True)
-        fail += results.count(False)
+        for uid, success in zip(batch, results):
+            if success:
+                ok += 1
+            else:
+                failed_users.append(uid)
         
         await asyncio.sleep(1.0) 
 
-    await message.answer(f"✅ Fast Broadcast Complete!\n\n✅ Sent: {ok}\n❌ Failed: {fail}", reply_markup=admin_menu_kb())
+    delete_msg = ""
+    if failed_users:
+        try:
+            await db.delete_bulk_users(failed_users)
+            delete_msg = f"\n\n🗑 <b>Deleted {len(failed_users)} inactive users.</b>"
+        except Exception as e:
+            logging.error(f"Delete failed: {e}")
+
+    await message.answer(f"✅ Fast Broadcast Complete!\n\n✅ Sent: {ok}\n❌ Failed: {len(failed_users)}{delete_msg}", reply_markup=admin_menu_kb())
 
 @router.message(F.text == "🔍 User Search")
 async def user_search_start(message: Message, state: FSMContext):
