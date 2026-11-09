@@ -50,7 +50,7 @@ class ScreenshotUpload(StatesGroup):
 class PaymentSettings(StatesGroup):
     waiting_value = State(); waiting_qr = State(); waiting_desc = State()
     waiting_welcome_text = State(); waiting_welcome_media = State()
-    waiting_greeting = State(); waiting_howto_video = State()
+    waiting_greeting = State()
     waiting_support = State(); waiting_howto_buy = State(); waiting_proof = State()
 
 class ReportIssue(StatesGroup):
@@ -165,10 +165,10 @@ def admin_menu_kb():
         [KeyboardButton(text="➕ Add Product"), KeyboardButton(text="📋 Manage Products")],
         [KeyboardButton(text="⏳ Pending Payments"), KeyboardButton(text="📊 Stats")],
         [KeyboardButton(text="💳 Payment Settings"), KeyboardButton(text="📝 Welcome Message")],
-        [KeyboardButton(text="💬 Greeting Message"), KeyboardButton(text="🎬 How-to Video")],
-        [KeyboardButton(text="🔗 Support Settings"), KeyboardButton(text="🎥 How to Buy Settings")],
-        [KeyboardButton(text="📸 Proof Settings"), KeyboardButton(text="📢 Broadcast")],
-        [KeyboardButton(text="🔍 User Search"), KeyboardButton(text="👑 Admin Manage")],
+        [KeyboardButton(text="💬 Greeting Message"), KeyboardButton(text="🎥 How to Buy Settings")],
+        [KeyboardButton(text="🔗 Support Settings"), KeyboardButton(text="📸 Proof Settings")],
+        [KeyboardButton(text="📢 Broadcast"), KeyboardButton(text="🔍 User Search")],
+        [KeyboardButton(text="👑 Admin Manage")],
         [KeyboardButton(text="🔙 Back to User")],
     ], resize_keyboard=True)
 
@@ -179,12 +179,11 @@ def videos_list_kb(vs):
         dur_text = f" / {duration}" if duration else ""
         rows.append([InlineKeyboardButton(text=f"{title} — ₹{price}{dur_text}", callback_data=f"view_{vid}")])
     
-    howto_url = get_cached("howto_buy_link", "https://t.me/YourUsername")
     support_url = get_cached("support_link", "https://t.me/YourUsername")
-    proof_url = get_cached("proof_link", "https://t.me/YourUsername")
+    proof_url = get_cached("proof_link", "https://t.me/YourChannel")
 
     rows.append([
-        InlineKeyboardButton(text="❓ How to Buy", url=howto_url),
+        InlineKeyboardButton(text="❓ How to Buy", callback_data="how_to_buy_text"),
         InlineKeyboardButton(text="💬 Support", url=support_url)
     ])
     rows.append([
@@ -331,6 +330,18 @@ async def cmd_refresh(message: Message):
 async def back_user(message: Message, state: FSMContext):
     await state.clear()
     await message.answer("User menu:", reply_markup=user_menu())
+
+@router.callback_query(F.data == "how_to_buy_text")
+async def how_to_buy_text_handler(call: CallbackQuery):
+    text = (
+        "📖 <b>How to Use</b>\n\n"
+        "1️⃣ <b>Browse Plans</b> — Choose from our VIP plans\n"
+        "2️⃣ <b>Buy Plan</b> — Confirm purchase using UPI Payment\n"
+        "3️⃣ <b>Get Access</b> — Receive your private Videos instantly\n\n"
+        "❓ <b>Need help?</b> Use Support to contact us."
+    )
+    await call.message.answer(text, parse_mode="HTML")
+    await call.answer()
 
 @router.callback_query(F.data == "back_list")
 async def back_list(call: CallbackQuery):
@@ -566,7 +577,6 @@ async def my_purchases(message: Message):
 
 @router.message(F.text == "📖 How to Use")
 async def how_to_use(message: Message):
-    howto = get_cached("howto_video", "")
     caption = (
         "📖 <b>How to Use</b>\n\n"
         "1️⃣ <b>Browse Plans</b> — Choose from our VIP plans\n"
@@ -574,12 +584,6 @@ async def how_to_use(message: Message):
         "3️⃣ <b>Get Access</b> — Receive your private Videos instantly\n\n"
         "❓ <b>Need help?</b> Use Report Issue to contact us."
     )
-    if howto:
-        try:
-            await message.answer_video(howto, caption=caption, parse_mode="HTML", protect_content=True)
-            return
-        except Exception:
-            pass
     await message.answer(caption, parse_mode="HTML")
 
 @router.message(F.text == "📢 Report Issue")
@@ -945,37 +949,6 @@ async def save_greeting(message: Message, state: FSMContext):
     await set_setting_cached("greeting_text", message.text)
     await state.clear()
     await message.answer("✅ Greeting updated!", reply_markup=admin_menu_kb())
-
-@router.message(F.text == "🎬 How-to Video")
-async def howto_video_menu(message: Message, state: FSMContext):
-    if not is_admin_cached(message.from_user.id): return
-    await state.clear()
-    current = "✅ Set" if get_cached("howto_video") else "❌ Not set"
-    await message.answer(
-        f"🎬 <b>How-to Video Settings</b>\n\nCurrent: {current}\n\nKya karna hai?",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🎬 Set/Change Video", callback_data="howto_set")],
-            [InlineKeyboardButton(text="🗑 Remove Video", callback_data="howto_del")],
-        ]), parse_mode="HTML"
-    )
-
-@router.callback_query(F.data == "howto_set")
-async def howto_set(call: CallbackQuery, state: FSMContext):
-    if not is_admin_cached(call.from_user.id): return
-    await state.set_state(PaymentSettings.waiting_howto_video)
-    await call.message.answer("🎬 How-to video bhejo:")
-
-@router.callback_query(F.data == "howto_del")
-async def howto_del(call: CallbackQuery):
-    if not is_admin_cached(call.from_user.id): return
-    await set_setting_cached("howto_video", "")
-    await call.message.answer("🗑 How-to video removed!")
-
-@router.message(PaymentSettings.waiting_howto_video, F.video)
-async def save_howto_video(message: Message, state: FSMContext):
-    await set_setting_cached("howto_video", message.video.file_id)
-    await state.clear()
-    await message.answer("✅ How-to video set ho gayi!", reply_markup=admin_menu_kb())
 
 # ==================== ADD / EDIT PRODUCT ====================
 @router.message(F.text == "➕ Add Product")
