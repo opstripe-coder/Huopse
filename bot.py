@@ -33,6 +33,7 @@ order_msg_refs = {}
 demo_msg_refs = {}
 DEFAULT_GREETING = "👋 Hello, {name}!\n\nChoose a plan to get started:"
 
+# ==================== FSM STATES ====================
 class AddVideo(StatesGroup):
     title = State(); price = State(); duration = State()
     description = State(); main_content = State(); add_demos = State()
@@ -50,6 +51,7 @@ class PaymentSettings(StatesGroup):
     waiting_value = State(); waiting_qr = State(); waiting_desc = State()
     waiting_welcome_text = State(); waiting_welcome_media = State()
     waiting_greeting = State(); waiting_howto_video = State()
+    waiting_support = State(); waiting_howto_buy = State(); waiting_proof = State()
 
 class ReportIssue(StatesGroup):
     waiting = State()
@@ -66,6 +68,7 @@ class AdminAdd(StatesGroup):
 class AdminMessageUser(StatesGroup):
     waiting = State()
 
+# ==================== CACHE & HELPERS ====================
 async def load_cache():
     global SETTINGS_CACHE, ADMINS_CACHE
     SETTINGS_CACHE = await db.get_all_settings()
@@ -145,6 +148,12 @@ async def _safe_send(bot, chat_id, kwargs):
         except Exception as e2:
             logging.error(f"Send failed completely {chat_id}: {e2}")
 
+def open_profile_kb(uid, un=None):
+    rows = [[InlineKeyboardButton(text="🔗 Open Profile", url=f"https://t.me/{un}")]] if un else []
+    rows.append([InlineKeyboardButton(text="💬 Message User", callback_data=f"msguser_{uid}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+# ==================== KEYBOARDS ====================
 def user_menu():
     return ReplyKeyboardMarkup(keyboard=[
         [KeyboardButton(text="📃 My Purchases")],
@@ -157,20 +166,32 @@ def admin_menu_kb():
         [KeyboardButton(text="⏳ Pending Payments"), KeyboardButton(text="📊 Stats")],
         [KeyboardButton(text="💳 Payment Settings"), KeyboardButton(text="📝 Welcome Message")],
         [KeyboardButton(text="💬 Greeting Message"), KeyboardButton(text="🎬 How-to Video")],
-        [KeyboardButton(text="📢 Broadcast"), KeyboardButton(text="🔍 User Search")],
-        [KeyboardButton(text="👑 Admin Manage")],
+        [KeyboardButton(text="🔗 Support Settings"), KeyboardButton(text="🎥 How to Buy Settings")],
+        [KeyboardButton(text="📸 Proof Settings"), KeyboardButton(text="📢 Broadcast")],
+        [KeyboardButton(text="🔍 User Search"), KeyboardButton(text="👑 Admin Manage")],
         [KeyboardButton(text="🔙 Back to User")],
     ], resize_keyboard=True)
 
-def admin_manage_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="➕ Add Admin", callback_data="adm_add")],
-        [InlineKeyboardButton(text="🗑 Remove Admin", callback_data="adm_remove_list")],
-        [InlineKeyboardButton(text="📋 Admin List", callback_data="adm_list")],
-    ])
-
 def videos_list_kb(vs):
-    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"{t} — ₹{p}{' / '+d if d else ''}", callback_data=f"view_{i}")] for i, t, p, d, _ in vs])
+    rows = []
+    for v in vs:
+        vid, title, price, duration, _ = v
+        dur_text = f" / {duration}" if duration else ""
+        rows.append([InlineKeyboardButton(text=f"{title} — ₹{price}{dur_text}", callback_data=f"view_{vid}")])
+    
+    howto_url = get_cached("howto_buy_link", "https://t.me/YourUsername")
+    support_url = get_cached("support_link", "https://t.me/YourUsername")
+    proof_url = get_cached("proof_link", "https://t.me/YourUsername")
+
+    rows.append([
+        InlineKeyboardButton(text="❓ How to Buy", url=howto_url),
+        InlineKeyboardButton(text="💬 Support", url=support_url)
+    ])
+    rows.append([
+        InlineKeyboardButton(text="📸 Proof", url=proof_url)
+    ])
+    
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 def video_view_kb(vid, owned=False):
     rows = [[InlineKeyboardButton(text="▶️ Watch Now" if owned else "💰 Buy Now", callback_data=f"watch_{vid}" if owned else f"buy_{vid}")]]
@@ -217,7 +238,6 @@ def payment_settings_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="✏️ Change UPI ID", callback_data="set_upi_id")],
         [InlineKeyboardButton(text="👤 Change UPI Name", callback_data="set_upi_name")],
-        [InlineKeyboardButton(text="🖼 Change QR Code", callback_data="set_qr")],
         [InlineKeyboardButton(text="📝 Description", callback_data="set_desc")],
     ])
 
@@ -228,10 +248,12 @@ def demos_manage_kb(vid):
         [InlineKeyboardButton(text="⬅️ Back", callback_data=f"manage_{vid}")],
     ])
 
-def open_profile_kb(uid, un=None):
-    rows = [[InlineKeyboardButton(text="🔗 Open Profile", url=f"https://t.me/{un}")]] if un else []
-    rows.append([InlineKeyboardButton(text="💬 Message User", callback_data=f"msguser_{uid}")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+def admin_manage_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Add Admin", callback_data="adm_add")],
+        [InlineKeyboardButton(text="🗑 Remove Admin", callback_data="adm_remove_list")],
+        [InlineKeyboardButton(text="📋 Admin List", callback_data="adm_list")],
+    ])
 
 # ==================== START & USER FLOWS ====================
 @router.message(Command("start"))
@@ -395,7 +417,6 @@ async def send_main_content(bot, chat_id, main_type, main_content, title):
 async def buy_video(call: CallbackQuery):
     vid = int(call.data.split("_")[1])
     
-    # Demo messages delete karo
     refs = demo_msg_refs.pop((call.from_user.id, vid), [])
     for chat_id, msg_id in refs:
         try:
@@ -420,11 +441,9 @@ async def buy_video(call: CallbackQuery):
     upi_name = get_cached("upi_name", UPI_NAME)
     description = get_cached("payment_description", "")
     
-    # UPI.pe jaisa simple format
     safe_upi_name = upi_name.replace(" ", "%20")
     upi_link = f"upi://pay?pa={upi_id}&pn={safe_upi_name}&am={price}&cu=INR"
     
-    # Bot ke andar hi QR generate karo
     qr = qrcode.QRCode(version=1, box_size=10, border=4)
     qr.add_data(upi_link)
     qr.make(fit=True)
@@ -627,7 +646,7 @@ async def banned_report_receive(message: Message, state: FSMContext):
     if count >= 10:
         await message.answer("🚫 Report limit reached.")
 
-# ==================== ADMIN FLOWS ====================
+# ==================== ADMIN APPROVE / REJECT ====================
 @router.callback_query(F.data.startswith("appr_"))
 async def approve(call: CallbackQuery):
     if not is_admin_cached(call.from_user.id):
@@ -641,19 +660,54 @@ async def approve(call: CallbackQuery):
     if status == "approved":
         await call.answer("Already approved", show_alert=True)
         return
+        
     await db.approve_order(oid)
     cancel_order_expiry(oid)
     v = await db.get_video(vid)
+    
     try:
         await call.message.edit_caption(caption=(call.message.caption or "") + "\n\n✅ <b>APPROVED</b>", parse_mode="HTML", reply_markup=None)
     except Exception:
         pass
-    try:
-        await call.bot.send_message(uid, f"✅ <b>Order #{oid} Approved!</b>\n\n🎬 {v[1]} ab aapka hai.\n📦 <b>My Purchases</b> me jaake watch karo.", parse_mode="HTML", reply_markup=user_menu())
-        await send_main_content(call.bot, uid, v[5], v[6], v[1])
-    except Exception as e:
-        logging.error(f"User notify failed: {e}")
+    
     await call.answer("Approved ✅")
+
+    async def send_to_buyer():
+        try:
+            await call.bot.send_message(uid, f"✅ <b>Order #{oid} Approved!</b>\n\n🎬 {v[1]} ab aapka hai.\n📦 <b>My Purchases</b> me jaake watch karo.", parse_mode="HTML", reply_markup=user_menu())
+            await send_main_content(call.bot, uid, v[5], v[6], v[1])
+        except Exception as e:
+            logging.error(f"User notify failed: {e}")
+    
+    async def send_promo_broadcast():
+        users = await db.all_users()
+        unique_users = list(set(users))
+        
+        promo_text = (
+            f"🔥 <b>NEW PURCHASE SUCCESS!</b> 🔥\n\n"
+            f"Someone just bought <b>{v[1]}</b> and got instant access! 🚀\n\n"
+            f"👉 <b>Buy Now to get your access:</b>"
+        )
+        
+        promo_kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=f"💰 Buy {v[1]}", callback_data=f"buy_{vid}")]
+        ])
+        
+        batch_size = 30
+        async def send_promo(u_id):
+            try:
+                await asyncio.wait_for(call.bot.send_message(u_id, promo_text, reply_markup=promo_kb, parse_mode="HTML"), timeout=3.0)
+                return True
+            except Exception:
+                return False
+
+        for i in range(0, len(unique_users), batch_size):
+            batch = unique_users[i:i+batch_size]
+            await asyncio.gather(*[send_promo(u_id) for u_id in batch])
+            await asyncio.sleep(1.0) 
+
+    asyncio.create_task(send_to_buyer())
+    asyncio.create_task(send_promo_broadcast())
 
 @router.callback_query(F.data.startswith("rej_"))
 async def reject(call: CallbackQuery):
@@ -699,16 +753,15 @@ async def pending_payments(message: Message):
                 logging.error(e)
     await message.answer(f"📋 {len(rows)} pending bheje.")
 
+# ==================== SETTINGS ====================
 @router.message(F.text == "💳 Payment Settings")
 async def payment_settings(message: Message, state: FSMContext):
-    if not is_admin_cached(message.from_user.id):
-        return
+    if not is_admin_cached(message.from_user.id): return
     await state.clear()
     upi_id = get_cached("upi_id", UPI_ID)
     upi_name = get_cached("upi_name", UPI_NAME)
-    qr_set = "✅ Set" if get_cached("qr_image", QR_IMAGE) else "❌ Not set"
     desc = get_cached("payment_description", "") or "—"
-    await message.answer(f"💳 <b>Payment Settings</b>\n\nUPI ID: <code>{upi_id}</code>\nName: {upi_name}\nQR: {qr_set}\nDescription: {desc}", reply_markup=payment_settings_kb(), parse_mode="HTML")
+    await message.answer(f"💳 <b>Payment Settings</b>\n\nUPI ID: <code>{upi_id}</code>\nName: {upi_name}\nDescription: {desc}", reply_markup=payment_settings_kb(), parse_mode="HTML")
 
 @router.callback_query(F.data == "set_upi_id")
 async def set_upi_id_start(call: CallbackQuery, state: FSMContext):
@@ -723,12 +776,6 @@ async def set_upi_name_start(call: CallbackQuery, state: FSMContext):
     await state.update_data(setting_key="upi_name")
     await state.set_state(PaymentSettings.waiting_value)
     await call.message.answer("👤 Naya UPI Name bhejo:")
-
-@router.callback_query(F.data == "set_qr")
-async def set_qr_start(call: CallbackQuery, state: FSMContext):
-    if not is_admin_cached(call.from_user.id): return
-    await state.set_state(PaymentSettings.waiting_qr)
-    await call.message.answer("🖼 QR code ki image bhejo:")
 
 @router.callback_query(F.data == "set_desc")
 async def set_desc_start(call: CallbackQuery, state: FSMContext):
@@ -746,12 +793,6 @@ async def save_payment_value(message: Message, state: FSMContext):
         label = "UPI ID" if key == "upi_id" else "UPI Name"
         await message.answer(f"✅ {label} updated!", reply_markup=admin_menu_kb())
 
-@router.message(PaymentSettings.waiting_qr, F.photo)
-async def save_qr(message: Message, state: FSMContext):
-    await set_setting_cached("qr_image", message.photo[-1].file_id)
-    await state.clear()
-    await message.answer("✅ QR Code set ho gaya!", reply_markup=admin_menu_kb())
-
 @router.message(PaymentSettings.waiting_desc, Command("skip"))
 async def skip_desc(message: Message, state: FSMContext):
     await set_setting_cached("payment_description", "")
@@ -763,6 +804,48 @@ async def save_desc(message: Message, state: FSMContext):
     await set_setting_cached("payment_description", message.text)
     await state.clear()
     await message.answer("✅ Description updated!", reply_markup=admin_menu_kb())
+
+@router.message(F.text == "🔗 Support Settings")
+async def support_settings(message: Message, state: FSMContext):
+    if not is_admin_cached(message.from_user.id): return
+    await state.clear()
+    current = get_cached("support_link", "Not Set")
+    await message.answer(f"🔗 <b>Support Link Settings</b>\n\nCurrent Link: <code>{current}</code>\n\nNaya link bhejo (jaise: https://t.me/AdminUsername):", parse_mode="HTML")
+    await state.set_state(PaymentSettings.waiting_support)
+
+@router.message(PaymentSettings.waiting_support, F.text)
+async def save_support_link(message: Message, state: FSMContext):
+    await set_setting_cached("support_link", message.text)
+    await state.clear()
+    await message.answer("✅ Support link updated!", reply_markup=admin_menu_kb())
+
+@router.message(F.text == "🎥 How to Buy Settings")
+async def howto_buy_settings(message: Message, state: FSMContext):
+    if not is_admin_cached(message.from_user.id): return
+    await state.clear()
+    current = get_cached("howto_buy_link", "Not Set")
+    await message.answer(f"🎥 <b>How to Buy Link Settings</b>\n\nCurrent Link: <code>{current}</code>\n\nNaya link bhejo (jaise: https://youtube.com/...):", parse_mode="HTML")
+    await state.set_state(PaymentSettings.waiting_howto_buy)
+
+@router.message(PaymentSettings.waiting_howto_buy, F.text)
+async def save_howto_link(message: Message, state: FSMContext):
+    await set_setting_cached("howto_buy_link", message.text)
+    await state.clear()
+    await message.answer("✅ How to Buy link updated!", reply_markup=admin_menu_kb())
+
+@router.message(F.text == "📸 Proof Settings")
+async def proof_settings(message: Message, state: FSMContext):
+    if not is_admin_cached(message.from_user.id): return
+    await state.clear()
+    current = get_cached("proof_link", "Not Set")
+    await message.answer(f"📸 <b>Proof Link</b>\n\nCurrent: <code>{current}</code>\n\nNaya link bhejo:", parse_mode="HTML")
+    await state.set_state(PaymentSettings.waiting_proof)
+
+@router.message(PaymentSettings.waiting_proof, F.text)
+async def save_proof_link(message: Message, state: FSMContext):
+    await set_setting_cached("proof_link", message.text)
+    await state.clear()
+    await message.answer("✅ Proof link updated!", reply_markup=admin_menu_kb())
 
 @router.message(F.text == "📝 Welcome Message")
 async def welcome_settings_menu(message: Message, state: FSMContext):
@@ -1224,6 +1307,7 @@ async def bc_send(message: Message, state: FSMContext):
         await asyncio.sleep(1.0) 
 
     await message.answer(f"✅ Fast Broadcast Complete!\n\n✅ Sent: {ok}\n❌ Failed: {fail}", reply_markup=admin_menu_kb())
+
 @router.message(F.text == "🔍 User Search")
 async def user_search_start(message: Message, state: FSMContext):
     if not is_admin_cached(message.from_user.id): return
