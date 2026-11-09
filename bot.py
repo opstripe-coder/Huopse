@@ -392,7 +392,6 @@ async def send_main_content(bot, chat_id, main_type, main_content, title):
 async def buy_video(call: CallbackQuery):
     vid = int(call.data.split("_")[1])
     
-    # Demo messages delete karo
     refs = demo_msg_refs.pop((call.from_user.id, vid), [])
     for chat_id, msg_id in refs:
         try:
@@ -417,19 +416,14 @@ async def buy_video(call: CallbackQuery):
     upi_name = get_cached("upi_name", UPI_NAME)
     description = get_cached("payment_description", "")
     
-    # 🔥 NAYA LOGIC: Bot ke andar hi QR generate kar rahe hain (No API)
+    # 🔥 Naya Working API format
     safe_upi_name = upi_name.replace(" ", "%20")
     upi_link = f"upi://pay?pa={upi_id}&pn={safe_upi_name}&am={price}&cu=INR"
     
-    qr = qrcode.QRCode(version=1, box_size=10, border=4)
-    qr.add_data(upi_link)
-    qr.make(fit=True)
-    img = qr.make_image(fill_color="black", back_color="white")
-    
-    bio = BytesIO()
-    img.save(bio, format="PNG")
-    bio.seek(0)
-    qr_file = BufferedInputFile(bio.read(), filename="qr.png")
+    # UPI apps ke liye URL encode karna zaroori hai
+    import urllib.parse
+    encoded_link = urllib.parse.quote(upi_link, safe="")
+    dynamic_qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=400x400&data={encoded_link}"
     
     base_text = (
         f"🧾 <b>Order #{order_id}</b>\n\n🎬 {title}\n💰 Amount: <b>₹{price}</b>\n\n"
@@ -442,8 +436,7 @@ async def buy_video(call: CallbackQuery):
     sent = None
     
     try:
-        # Yahan hum direct file bhej rahe hain, link nahi
-        sent = await call.message.answer_photo(photo=qr_file, caption=base_text, reply_markup=kb, parse_mode="HTML")
+        sent = await call.message.answer_photo(photo=dynamic_qr_url, caption=base_text, reply_markup=kb, parse_mode="HTML")
     except Exception as e:
         logging.error(f"QR image failed: {e}")
         
