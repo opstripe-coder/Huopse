@@ -391,19 +391,24 @@ async def send_main_content(bot, chat_id, main_type, main_content, title):
 @router.callback_query(F.data.startswith("buy_"))
 async def buy_video(call: CallbackQuery):
     vid = int(call.data.split("_")[1])
+    
+    # Demo messages delete karo
     refs = demo_msg_refs.pop((call.from_user.id, vid), [])
     for chat_id, msg_id in refs:
         try:
             await call.bot.delete_message(chat_id=chat_id, message_id=msg_id)
         except Exception:
             pass
+            
     v = await db.get_video(vid)
     if not v:
         await call.answer("Not found", show_alert=True)
         return
+        
     if await db.user_owns_video(call.from_user.id, vid):
         await call.answer("Already purchased!", show_alert=True)
         return
+        
     title = v[1]
     price = v[2]
     order_id = await db.create_order(call.from_user.id, vid, price=price)
@@ -412,10 +417,9 @@ async def buy_video(call: CallbackQuery):
     upi_name = get_cached("upi_name", UPI_NAME)
     description = get_cached("payment_description", "")
     
-    # 🔥 NAYA LOGIC: Dynamic QR Generate karna UPI ID aur Amount ke saath
-    # UPI Name me space ho to usko %20 me convert karo (UPI apps ke liye zaroori)
-safe_upi_name = upi_name.replace(" ", "%20")
-upi_link = f"upi://pay?pa={upi_id}&pn={safe_upi_name}&am={price}&cu=INR"
+    # NAYA LOGIC: Dynamic QR Generate karna UPI ID aur Amount ke saath
+    safe_upi_name = upi_name.replace(" ", "%20")
+    upi_link = f"upi://pay?pa={upi_id}&pn={safe_upi_name}&am={price}&cu=INR"
     dynamic_qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=400x400&data={upi_link}"
     
     base_text = (
