@@ -329,7 +329,9 @@ async def receive_screenshot(message: Message, state: FSMContext):
         file_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_info.file_path}"
         ocr_api_url = f"https://api.ocr.space/parse/imageurl?apikey=helloworld&url={file_url}"
         async with aiohttp.ClientSession() as session:
-            async with session.get(ocr_api_url) as resp: ocr_data = await resp.json()
+    # 10 second ka timeout laga diya hai taaki bot atke nahi
+    async with session.get(ocr_api_url, timeout=10) as resp:
+        ocr_data = await resp.json()
         if ocr_data.get("ParsedResults"):
             parsed_text = ocr_data["ParsedResults"][0]["ParsedText"].lower()
             has_amount = expected_amount in parsed_text
