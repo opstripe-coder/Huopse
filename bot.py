@@ -582,6 +582,7 @@ async def receive_screenshot(message: Message, state: FSMContext):
         file_info = await message.bot.get_file(file_id)
         file_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_info.file_path}"
         
+        # Google Lens API (Fast aur Reliable)
         ocr_api_url = f"https://api.ocr.space/parse/imageurl?apikey=helloworld&url={file_url}"
         
         async with aiohttp.ClientSession() as session:
