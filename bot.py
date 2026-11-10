@@ -3,7 +3,6 @@ import asyncio
 import json
 import logging
 import qrcode
-import aiohttp
 from io import BytesIO
 from aiogram.types import BufferedInputFile
 from aiogram import Bot, Dispatcher, F, Router
@@ -53,7 +52,6 @@ class PaymentSettings(StatesGroup):
     waiting_welcome_text = State(); waiting_welcome_media = State()
     waiting_greeting = State()
     waiting_support = State(); waiting_howto_buy = State(); waiting_proof = State()
-    waiting_bank_name = State()
 
 class ReportIssue(StatesGroup):
     waiting = State()
@@ -166,11 +164,11 @@ def admin_menu_kb():
     return ReplyKeyboardMarkup(keyboard=[
         [KeyboardButton(text="➕ Add Product"), KeyboardButton(text="📋 Manage Products")],
         [KeyboardButton(text="⏳ Pending Payments"), KeyboardButton(text="📊 Stats")],
-        [KeyboardButton(text="💳 Payment Settings"), KeyboardButton(text="🏦 Set Bank Name")],
-        [KeyboardButton(text="📝 Welcome Message"), KeyboardButton(text="💬 Greeting Message")],
-        [KeyboardButton(text="🎥 How to Buy Settings"), KeyboardButton(text="🔗 Support Settings")],
-        [KeyboardButton(text="📸 Proof Settings"), KeyboardButton(text="📢 Broadcast")],
-        [KeyboardButton(text="🔍 User Search"), KeyboardButton(text="👑 Admin Manage")],
+        [KeyboardButton(text="💳 Payment Settings"), KeyboardButton(text="📝 Welcome Message")],
+        [KeyboardButton(text="💬 Greeting Message"), KeyboardButton(text="🎥 How to Buy Settings")],
+        [KeyboardButton(text="🔗 Support Settings"), KeyboardButton(text="📸 Proof Settings")],
+        [KeyboardButton(text="📢 Broadcast"), KeyboardButton(text="🔍 User Search")],
+        [KeyboardButton(text="👑 Admin Manage")],
         [KeyboardButton(text="🔙 Back to User")],
     ], resize_keyboard=True)
 
@@ -328,6 +326,7 @@ async def cmd_refresh(message: Message):
     await refresh_cache()
     await message.answer("✅ Cache refreshed from database.")
 
+# 🔥 NAYA COMMAND: Ghost Orders Clean karne ke liye
 @router.message(Command("clean_pending"))
 async def clean_pending_orders(message: Message):
     if not is_admin_cached(message.from_user.id): 
@@ -554,92 +553,23 @@ async def receive_screenshot(message: Message, state: FSMContext):
         await state.clear()
         await message.answer("⚠️ Order nahi mila.")
         return
-    
-    status_msg = await message.answer("⏳ <b>Screenshot verify kar raha hu...</b>\nThoda wait karein.", parse_mode="HTML")
-    
     file_id = message.photo[-1].file_id
     await db.attach_screenshot(order_id, file_id)
-    
+    await state.clear()
     order = await db.get_order(order_id)
     if not order:
-        await state.clear()
-        await status_msg.edit_text("⚠️ Order not found.")
+        await message.answer("⚠️ Order not found.")
         return
-        
     v = await db.get_video(order[2])
     if not v:
-        await state.clear()
-        await status_msg.edit_text("⚠️ Ye product ab available nahi hai.")
+        await message.answer("⚠️ Ye product ab available nahi hai.")
         return
-        
-    expected_amount = str(v[2])
-    expected_bank = get_cached("bank_name", "").lower().strip()
-    expected_upi = get_cached("upi_id", "").lower().strip()
-    
-    is_payment_successful = False
-    
-    try:
-        file_info = await message.bot.get_file(file_id)
-        file_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_info.file_path}"
-        
-        # Google Lens API (Fast aur Reliable)
-        ocr_api_url = f"https://api.ocr.space/parse/imageurl?apikey=helloworld&url={file_url}"
-        
-        async with aiohttp.ClientSession() as session:
-            async with session.get(ocr_api_url, timeout=10) as resp:
-                ocr_data = await resp.json()
-                
-        if ocr_data.get("ParsedResults"):
-            parsed_text = ocr_data["ParsedResults"][0]["ParsedText"].lower()
-            
-            has_amount = expected_amount in parsed_text
-            has_success_word = ("success" in parsed_text or "paid" in parsed_text or "received" in parsed_text)
-            
-            if expected_upi and expected_upi in parsed_text:
-                is_payment_successful = has_amount and has_success_word
-            elif expected_bank and expected_bank in parsed_text:
-                is_payment_successful = has_amount and has_success_word
-            else:
-                is_payment_successful = False
-                
-    except Exception as e:
-        logging.error(f"OCR API Error: {e}")
-        is_payment_successful = False
-
-    await state.clear()
-
-    if is_payment_successful:
-        await db.approve_order(order_id)
-        cancel_order_expiry(order_id)
-        
-        await status_msg.edit_text(
-            f"✅ <b>Payment Verified Successfully!</b>\n\nOrder <b>#{order_id}</b> approve ho gaya hai.\n📦 Niche aapki file bheji ja rahi hai.", 
-            parse_mode="HTML"
-        )
-        
-        try:
-            await send_main_content(message.bot, message.from_user.id, v[5], v[6], v[1])
-        except Exception as e:
-            logging.error(f"File send failed: {e}")
-            
-        await notify_all_admins(
-            message.bot,
-            text=f"✅ <b>Auto-Approved Order #{order_id}</b>\n👤 {message.from_user.full_name}\n🎬 {v[1]}\n💰 ₹{v[2]}",
-            parse_mode="HTML"
-        )
-        return
-
-    await status_msg.edit_text(
-        f"⏳ <b>Manual Verification Required</b>\n\nScreenshot receive ho gaya hai. Admin jaldi verify karke aapko access de dega.",
-        parse_mode="HTML", 
-        reply_markup=user_menu()
-    )
-    
+    await message.answer(f"✅ Screenshot received for Order <b>#{order_id}</b>!\n\n⏳ Admin verify karega. Approve hone par notification milega.", parse_mode="HTML", reply_markup=user_menu())
     tasks = []
     for admin_id in ADMINS_CACHE:
         tasks.append(message.bot.send_photo(
             admin_id, photo=file_id,
-            caption=f"⚠️ <b>OCR FAILED - Manual Check</b>\n\n🧾 Order: <code>#{order_id}</code>\n👤 {message.from_user.full_name}\n🆔 <code>{message.from_user.id}</code>\n🎬 {v[1]}\n💰 Expected: ₹{v[2]}\n\n<i>Bot is screenshot ko padh nahi paya ya details match nahi hui.</i>",
+            caption=f"📸 <b>Payment Screenshot</b>\n\n🧾 Order: <code>#{order_id}</code>\n👤 {message.from_user.full_name}\n🔗 @{message.from_user.username or '—'}\n🆔 <code>{message.from_user.id}</code>\n🎬 {v[1]}\n💰 ₹{v[2]}\n\n⚠️ Verify karke Approve/Reject karo.",
             reply_markup=admin_order_kb(order_id), parse_mode="HTML"
         ))
     await asyncio.gather(*tasks, return_exceptions=True)
@@ -776,6 +706,7 @@ async def approve(call: CallbackQuery):
             f"👉 <b>Buy Now to get your access:</b>"
         )
         
+        # 🔥 Saare plans ke buttons nikal rahe hain (view_ pe jayega taaki pehle demo dikhe)
         all_vs = await db.get_videos()
         promo_rows = []
         for pv in all_vs:
@@ -1023,25 +954,6 @@ async def save_desc(message: Message, state: FSMContext):
     await set_setting_cached("payment_description", message.text)
     await state.clear()
     await message.answer("✅ Description updated!", reply_markup=admin_menu_kb())
-
-@router.message(F.text == "🏦 Set Bank Name")
-async def bank_name_settings(message: Message, state: FSMContext):
-    if not is_admin_cached(message.from_user.id): return
-    await state.clear()
-    current = get_cached("bank_name", "Not Set")
-    await message.answer(
-        f"🏦 <b>Bank / UPI Name Settings</b>\n\n"
-        f"Current Name: <code>{current}</code>\n\n"
-        f"Wo naam bhejo jo screenshot me dikhta hai (jaise: MINTI KUMARI ya Paytm):",
-        parse_mode="HTML"
-    )
-    await state.set_state(PaymentSettings.waiting_bank_name)
-
-@router.message(PaymentSettings.waiting_bank_name, F.text)
-async def save_bank_name(message: Message, state: FSMContext):
-    await set_setting_cached("bank_name", message.text.strip().lower())
-    await state.clear()
-    await message.answer("✅ Bank Name set ho gaya! Ab bot sirf isi naam ko verify karega.", reply_markup=admin_menu_kb())
 
 @router.message(F.text == "🔗 Support Settings")
 async def support_settings(message: Message, state: FSMContext):
