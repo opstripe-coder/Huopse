@@ -326,7 +326,6 @@ async def cmd_refresh(message: Message):
     await refresh_cache()
     await message.answer("✅ Cache refreshed from database.")
 
-# 🔥 NAYA COMMAND: Ghost Orders Clean karne ke liye
 @router.message(Command("clean_pending"))
 async def clean_pending_orders(message: Message):
     if not is_admin_cached(message.from_user.id): 
@@ -839,7 +838,7 @@ async def bulk_approve(call: CallbackQuery):
     
     async with db._pool.acquire() as conn:
         rows = await conn.fetch(
-            "SELECT id, user_id, video_id FROM orders "
+            "SELECT id, user_id, video_id, screenshot_file_id FROM orders "
             "WHERE status = 'pending_verification' AND screenshot_file_id IS NOT NULL"
         )
         
@@ -849,25 +848,70 @@ async def bulk_approve(call: CallbackQuery):
         
     approved_count = 0
     for row in rows:
-        oid = row["id"]
-        uid = row["user_id"]
-        vid = row["video_id"]
+        oid, uid, vid, ss_id = row["id"], row["user_id"], row["video_id"], row["screenshot_file_id"]
         
         await db.approve_order(oid)
         cancel_order_expiry(oid)
         v = await db.get_video(vid)
         
+        # 1. User ko file bhejo
         async def send_file(u, v_data, o_id):
             try:
                 await call.bot.send_message(u, f"✅ <b>Order #{o_id} Approved!</b>\n\n🎬 {v_data[1]} ab aapka hai.", parse_mode="HTML", reply_markup=user_menu())
                 await send_main_content(call.bot, u, v_data[5], v_data[6], v_data[1])
-            except Exception:
-                pass
+            except Exception as e:
+                logging.error(f"File send failed: {e}")
                 
         asyncio.create_task(send_file(uid, v, oid))
+        
+        # 2. Sabko Promo Broadcast bhejo (Background me)
+        async def send_promo_broadcast(v_data, ss_id, o_id):
+            users = await db.all_users()
+            unique_users = list(set(users))
+            
+            promo_text = (
+                f"🔥 <b>NEW PURCHASE SUCCESS!</b> 🔥\n\n"
+                f"Someone just bought <b>{v_data[1]}</b> and got instant access! 🚀\n\n"
+                f"👉 <b>Buy Now to get your access:</b>"
+            )
+            
+            all_vs = await db.get_videos()
+            promo_rows = [[InlineKeyboardButton(text=f"Buy {pv[1]} — ₹{pv[2]}{f' / {pv[3]}' if pv[3] else ''}", callback_data=f"view_{pv[0]}")] for pv in all_vs]
+            promo_kb = InlineKeyboardMarkup(inline_keyboard=promo_rows)
+            
+            batch_size = 30
+            failed_users = []
+            
+            async def send_promo(u_id):
+                try:
+                    if ss_id:
+                        await asyncio.wait_for(call.bot.send_photo(u_id, photo=ss_id, caption=promo_text, reply_markup=promo_kb, parse_mode="HTML"), timeout=5.0)
+                    else:
+                        await asyncio.wait_for(call.bot.send_message(u_id, promo_text, reply_markup=promo_kb, parse_mode="HTML"), timeout=5.0)
+                    return True
+                except Exception:
+                    return False
+
+            for i in range(0, len(unique_users), batch_size):
+                batch = unique_users[i:i+batch_size]
+                results = await asyncio.gather(*[send_promo(u_id) for u_id in batch])
+                
+                for u_id, success in zip(batch, results):
+                    if not success:
+                        failed_users.append(u_id)
+                        
+                await asyncio.sleep(1.0) 
+
+            if failed_users:
+                try:
+                    await db.delete_bulk_users(failed_users)
+                except Exception as e:
+                    logging.error(f"Promo delete failed: {e}")
+
+        asyncio.create_task(send_promo_broadcast(v, ss_id, oid))
         approved_count += 1
     
-    await call.message.answer(f"✅ <b>{approved_count} Orders Approved!</b>\n\nSabhi users ko unki files bhej di gayi hain.", parse_mode="HTML")
+    await call.message.answer(f"✅ <b>{approved_count} Orders Approved!</b>\n\nSabhi users ko unki files bhej di gayi hain aur promo broadcast bhi shuru ho gaya hai.", parse_mode="HTML")
 
 @router.callback_query(F.data == "bulk_rej")
 async def bulk_reject(call: CallbackQuery):
