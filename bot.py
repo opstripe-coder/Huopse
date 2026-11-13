@@ -111,12 +111,11 @@ async def auto_delete(bot, chat_id, message_id, delay=AUTO_DELETE_SECONDS):
 def schedule_delete(message, delay=AUTO_DELETE_SECONDS):
     asyncio.create_task(auto_delete(message.bot, message.chat.id, message.message_id, delay))
 
-# 🔥 Background Parallel Delete (Sirf Bot ke messages delete karega, user ke nahi)
+# 🔥 Background Parallel Delete (Instant Cleanup)
 async def background_cleanup(bot, chat_id, message_id):
     tasks = []
     for i in range(message_id - 1, message_id - 50, -1):
         tasks.append(bot.delete_message(chat_id=chat_id, message_id=i))
-    # return_exceptions=True se agar user ka message delete nahi hoga toh error nahi aayega
     await asyncio.gather(*tasks, return_exceptions=True)
 
 # 🔥 Accurate Stats (Total Users, Active Users)
@@ -353,7 +352,6 @@ async def cmd_start(message: Message, state: FSMContext):
     if not sent:
         sent = await message.answer(wc, parse_mode="HTML", protect_content=True) 
     
-    # 🔥 Auto-delete sirf welcome msg ke liye
     schedule_delete(sent, delay=300)
     
     old_ref = welcome_msg_ref.get(u.id)
@@ -820,6 +818,7 @@ async def banned_report_receive(message: Message, state: FSMContext):
 # ==================== ADMIN APPROVE / REJECT ====================
 @router.callback_query(F.data.startswith("appr_"))
 async def approve(call: CallbackQuery):
+    global TOTAL_USERS_OFFSET
     if not is_admin_cached(call.from_user.id):
         await call.answer("Only admin", show_alert=True)
         return
@@ -856,6 +855,7 @@ async def approve(call: CallbackQuery):
             logging.error(f"User notify failed: {e}")
     
     async def send_promo_broadcast():
+        global TOTAL_USERS_OFFSET
         users = await db.all_users()
         unique_users = list(set(users))
         
@@ -908,7 +908,13 @@ async def approve(call: CallbackQuery):
             await asyncio.sleep(1.5) 
 
         if failed_users:
-            logging.info(f"Promo: {len(failed_users)} users ko message nahi gaya (shayad bot block hai). Inko database se delete NAHI kiya gaya.")
+            try:
+                await db.delete_bulk_users(failed_users)
+                TOTAL_USERS_OFFSET += len(failed_users)
+                await set_setting_cached("total_users_offset", str(TOTAL_USERS_OFFSET))
+                logging.info(f"Promo: {len(failed_users)} users ko delete kar diya gaya DB se (Total Users safe rahenge).")
+            except Exception as e:
+                logging.error(f"Promo delete failed: {e}")
 
     asyncio.create_task(send_to_buyer())
     asyncio.create_task(send_promo_broadcast())
@@ -992,6 +998,7 @@ async def pending_payments(message: Message):
 
 @router.callback_query(F.data == "bulk_appr")
 async def bulk_approve(call: CallbackQuery):
+    global TOTAL_USERS_OFFSET
     if not is_admin_cached(call.from_user.id): return
     await call.message.edit_text("⏳ Saare pending orders approve ho rahe hain...")
     
@@ -1023,6 +1030,7 @@ async def bulk_approve(call: CallbackQuery):
         asyncio.create_task(send_file(uid, v, oid))
         
         async def send_promo_broadcast(v_data, ss_id, o_id):
+            global TOTAL_USERS_OFFSET
             users = await db.all_users()
             unique_users = list(set(users))
             
@@ -1064,7 +1072,13 @@ async def bulk_approve(call: CallbackQuery):
                 await asyncio.sleep(1.5) 
 
             if failed_users:
-                logging.info(f"Promo: {len(failed_users)} users ko message nahi gaya (shayad bot block hai). Inko database se delete NAHI kiya gaya.")
+                try:
+                    await db.delete_bulk_users(failed_users)
+                    TOTAL_USERS_OFFSET += len(failed_users)
+                    await set_setting_cached("total_users_offset", str(TOTAL_USERS_OFFSET))
+                    logging.info(f"Promo: {len(failed_users)} users deleted from DB (Total Users safe).")
+                except Exception as e:
+                    logging.error(f"Promo delete failed: {e}")
 
         asyncio.create_task(send_promo_broadcast(v, ss_id, oid))
         approved_count += 1
@@ -1595,12 +1609,14 @@ async def stats_cmd(message: Message):
 
 @router.message(F.text == "📢 Broadcast")
 async def bc_start(message: Message, state: FSMContext):
+    global TOTAL_USERS_OFFSET
     if not is_admin_cached(message.from_user.id): return
     await state.set_state(Broadcast.msg)
     await message.answer("📢 Broadcast message bhejo (text/photo/video):")
 
 @router.message(Broadcast.msg)
 async def bc_send(message: Message, state: FSMContext):
+    global TOTAL_USERS_OFFSET
     await state.clear()
     users = await db.all_users()
     unique_users = list(set(users)) 
@@ -1634,11 +1650,15 @@ async def bc_send(message: Message, state: FSMContext):
         
         await asyncio.sleep(1.5) 
 
-    # 🔥 Failed users ko database se delete NAHI karenge (Total Users safe rahenge)
     delete_msg = ""
     if failed_users:
-        logging.info(f"Broadcast: {len(failed_users)} users ko message nahi gaya. Inko database se delete NAHI kiya gaya.")
-        delete_msg = f"\n\n⚠️ <b>{len(failed_users)} inactive users ko message nahi gaya (par unhe delete nahi kiya gaya).</b>"
+        try:
+            await db.delete_bulk_users(failed_users)
+            TOTAL_USERS_OFFSET += len(failed_users)
+            await set_setting_cached("total_users_offset", str(TOTAL_USERS_OFFSET))
+            delete_msg = f"\n\n🗑 <b>{len(failed_users)} inactive users delete ho gaye (Total Users safe rahenge).</b>"
+        except Exception as e:
+            logging.error(f"Delete failed: {e}")
 
     await message.answer(f"✅ Fast Broadcast Complete!\n\n✅ Sent: {ok}\n❌ Failed: {len(failed_users)}{delete_msg}", reply_markup=admin_menu_kb())
 
