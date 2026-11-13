@@ -153,13 +153,6 @@ def open_profile_kb(uid, un=None):
     rows.append([InlineKeyboardButton(text="💬 Message User", callback_data=f"msguser_{uid}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
-async def clean_user_chat(bot, chat_id, message_id, count=30):
-    for i in range(message_id - 1, message_id - count, -1):
-        try:
-            await bot.delete_message(chat_id=chat_id, message_id=i)
-        except Exception:
-            pass
-
 # ==================== KEYBOARDS ====================
 def user_menu():
     return ReplyKeyboardMarkup(keyboard=[
@@ -267,8 +260,12 @@ async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     u = message.from_user
     
-    # 🔥 PURANE MESSAGES DELETE (Pichle 30)
-    await clean_user_chat(message.bot, u.id, message.message_id, 30)
+    # 🔥 PURANE 10 MESSAGES DELETE
+    for i in range(message.message_id - 1, message.message_id - 10, -1):
+        try:
+            await message.bot.delete_message(chat_id=u.id, message_id=i)
+        except Exception:
+            pass
 
     await db.add_user(u.id, u.username or "", u.first_name or "")
     
@@ -371,7 +368,7 @@ async def back_list(call: CallbackQuery):
     # 🔥 Purana plan msg delete karo
     try:
         await call.message.delete()
-    except:
+    except Exception:
         pass
     
     vs = await db.get_videos()
@@ -386,8 +383,11 @@ async def back_list(call: CallbackQuery):
 
 @router.callback_query(F.data.startswith("view_"))
 async def view_video(call: CallbackQuery):
-    # 🔥 Plan click par purane 20 msgs delete karo
-    await clean_user_chat(call.bot, call.from_user.id, call.message.message_id, 20)
+    # 🔥 Plans list wale message ko delete karo
+    try:
+        await call.message.delete()
+    except Exception:
+        pass
     
     try:
         vid = int(call.data.split("_")[1])
@@ -464,8 +464,11 @@ async def send_main_content(bot, chat_id, main_type, main_content, title):
 async def buy_video(call: CallbackQuery):
     vid = int(call.data.split("_")[1])
     
-    # 🔥 Buy Now par purane 15 msgs delete karo
-    await clean_user_chat(call.bot, call.from_user.id, call.message.message_id, 15)
+    # 🔥 Plan detail wale message ko delete karo
+    try:
+        await call.message.delete()
+    except Exception:
+        pass
     
     refs = demo_msg_refs.pop((call.from_user.id, vid), [])
     for chat_id, msg_id in refs:
@@ -542,16 +545,35 @@ async def cancel_order_cb(call: CallbackQuery):
     if o[3] != 'awaiting_screenshot':
         await call.answer("Order already processed.", show_alert=True)
         return
+    
     await db.cancel_order(order_id)
     cancel_order_expiry(order_id)
     order_msg_refs.pop(order_id, None)
+    
+    # 🔥 QR wala message delete karo
     try:
-        await call.message.edit_caption(caption="❌ <b>Order Cancelled</b>\n\nAapne ye order cancel kar diya.", parse_mode="HTML", reply_markup=None)
+        await call.message.delete()
     except Exception:
-        try:
-            await call.message.edit_text("❌ <b>Order Cancelled</b>\n\nAapne ye order cancel kar diya.", parse_mode="HTML", reply_markup=None)
-        except Exception:
-            pass
+        pass
+    
+    # 🔥 Wapas plans list bhejo
+    vs = await db.get_videos()
+    invisible = "​"
+    g = get_cached("greeting_text", DEFAULT_GREETING).replace("{name}", call.from_user.first_name) + "\n" + invisible
+    
+    if vs:
+        await call.bot.send_message(
+            chat_id=call.from_user.id, 
+            text="❌ <b>Order Cancelled</b>\n\n" + g, 
+            reply_markup=videos_list_kb(vs), 
+            parse_mode="HTML"
+        )
+    else:
+        await call.bot.send_message(
+            chat_id=call.from_user.id, 
+            text="❌ <b>Order Cancelled</b>\n\n" + g, 
+            parse_mode="HTML"
+        )
     await call.answer("Cancelled")
 
 @router.callback_query(F.data.startswith("paid_"))
