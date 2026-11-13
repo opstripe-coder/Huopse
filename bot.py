@@ -24,8 +24,8 @@ import database as db
 
 logging.basicConfig(level=logging.INFO)
 router = Router()
-AUTO_DELETE_SECONDS = 300  # 5 Mins for general messages
-ORDER_EXPIRY_SECONDS = 600  # 10 Mins for QR Expiry
+AUTO_DELETE_SECONDS = 300  # 5 Mins
+ORDER_EXPIRY_SECONDS = 600  # 10 Mins
 SETTINGS_CACHE = {}
 ADMINS_CACHE = set()
 order_expiry_tasks = {}
@@ -34,7 +34,6 @@ demo_msg_refs = {}
 welcome_msg_ref = {}
 DEFAULT_GREETING = "👋 Hello, {name}!\n\nChoose a plan to get started:"
 
-# 🔥 PERMANENT TOTAL USERS COUNTER (DB me add hoga, taaki delete hone pe bhi count na gire)
 TOTAL_USERS_OFFSET = 0 
 
 # ==================== FSM STATES ====================
@@ -78,7 +77,6 @@ async def load_cache():
     SETTINGS_CACHE = await db.get_all_settings()
     ADMINS_CACHE = set(await db.get_all_admins()) | {ADMIN_ID}
     
-    # 🔥 DB se permanent offset load karo
     offset_str = SETTINGS_CACHE.get("total_users_offset", "0")
     try:
         TOTAL_USERS_OFFSET = int(offset_str)
@@ -113,35 +111,27 @@ async def auto_delete(bot, chat_id, message_id, delay=AUTO_DELETE_SECONDS):
 def schedule_delete(message, delay=AUTO_DELETE_SECONDS):
     asyncio.create_task(auto_delete(message.bot, message.chat.id, message.message_id, delay))
 
-# 🔥 Background Parallel Delete (Instant Cleanup for /start old messages)
+# 🔥 Background Parallel Delete (Sirf Bot ke messages delete karega, user ke nahi)
 async def background_cleanup(bot, chat_id, message_id):
     tasks = []
     for i in range(message_id - 1, message_id - 50, -1):
         tasks.append(bot.delete_message(chat_id=chat_id, message_id=i))
+    # return_exceptions=True se agar user ka message delete nahi hoga toh error nahi aayega
     await asyncio.gather(*tasks, return_exceptions=True)
 
-# 🔥 Accurate Stats (Total Users, Active Users, etc.)
+# 🔥 Accurate Stats (Total Users, Active Users)
 async def get_accurate_stats():
     global TOTAL_USERS_OFFSET
     async with db._pool.acquire() as conn:
-        # Active Users (DB me jo bache hain, matlab block nahi kiya)
         active_users = await conn.fetchval("SELECT COUNT(*) FROM users")
-        
-        # Total Users = Current DB users + Offset (jo delete ho gaye unka count)
         users = active_users + TOTAL_USERS_OFFSET
-        
         videos = await conn.fetchval("SELECT COUNT(*) FROM videos")
         banned = await conn.fetchval("SELECT COUNT(*) FROM users WHERE is_banned = 1")
         admins = len(ADMINS_CACHE)
-        
         total_orders = await conn.fetchval("SELECT COUNT(*) FROM orders")
         approved = await conn.fetchval("SELECT COUNT(*) FROM orders WHERE status = 'approved'")
-        
-        # Pending sirf wahi jisme screenshot aa chuka hai
         pending = await conn.fetchval("SELECT COUNT(*) FROM orders WHERE status = 'pending_verification' AND screenshot_file_id IS NOT NULL")
-        
         rejected = await conn.fetchval("SELECT COUNT(*) FROM orders WHERE status = 'rejected'")
-        
         revenue = await conn.fetchval("SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'approved'")
         
         return {
@@ -165,35 +155,25 @@ def format_stats_text(s):
     return text
 
 async def expire_order(bot, order_id):
-    await asyncio.sleep(ORDER_EXPIRY_SECONDS) # 10 mins wait
-    
+    await asyncio.sleep(ORDER_EXPIRY_SECONDS)
     o = await db.get_order(order_id)
     if not o or o[3] != 'awaiting_screenshot':
         return
-        
     await db.cancel_order(order_id)
-    
     ref = order_msg_refs.pop(order_id, None)
     if not ref:
         return
-        
     chat_id, msg_id = ref
-    
-    # 🔥 Purana QR wala message (photo) delete karo
     try:
         await bot.delete_message(chat_id=chat_id, message_id=msg_id)
     except Exception:
         pass
-        
-    # 🔥 Naya text message bhejo with Buy Now button
-    text = "⏰ <b>ORDER EXPIRED</b>\n\nYe order 10 minutes me complete nahi hua.\nNaya order karne ke liye neeche button dabao."
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🛒 Buy Now", callback_data="back_list")]
-    ])
     
+    text = "⏰ <b>ORDER EXPIRED</b>\n\nYe order 10 minutes me complete nahi hua.\nNaya order karne ke liye neeche button dabao."
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🛒 Buy Now", callback_data="back_list")]])
     try:
         msg = await bot.send_message(chat_id=chat_id, text=text, reply_markup=kb, parse_mode="HTML")
-        schedule_delete(msg)  # Ye expired msg bhi 5 min baad auto-delete ho jayega
+        schedule_delete(msg)
     except Exception:
         pass
 
@@ -263,10 +243,7 @@ def videos_list_kb(vs):
         InlineKeyboardButton(text="❓ How to Buy", callback_data="how_to_buy_text"),
         InlineKeyboardButton(text="💬 Support", url=support_url)
     ])
-    rows.append([
-        InlineKeyboardButton(text="📸 Proof", url=proof_url)
-    ])
-    
+    rows.append([InlineKeyboardButton(text="📸 Proof", url=proof_url)])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 def video_view_kb(vid, owned=False):
@@ -337,12 +314,10 @@ async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     u = message.from_user
     
-    # 1. Turant background me purane messages cleanup start karo
     asyncio.create_task(background_cleanup(message.bot, u.id, message.message_id))
     
     await db.add_user(u.id, u.username or "", u.first_name or "")
     
-    # Ban check
     if await db.is_banned(u.id):
         user = await db.get_user(u.id)
         reports = user[4] if user else 0
@@ -353,18 +328,14 @@ async def cmd_start(message: Message, state: FSMContext):
             await message.answer(txt, parse_mode="HTML", reply_markup=banned_contact_kb())
         return
         
-    # Admin check
     if is_admin_cached(u.id):
         s = await get_accurate_stats() 
-        await message.answer(
-            format_stats_text(s),
-            reply_markup=admin_menu_kb(), parse_mode="HTML"
-        )
+        await message.answer(format_stats_text(s), reply_markup=admin_menu_kb(), parse_mode="HTML")
         return
 
     invisible = "​" 
     
-    # 🔥 2. HAR BAAR Welcome Message + Photo/Video bhejna hai
+    # 1. WELCOME MESSAGE (Sirf ye 5 min baad delete hoga)
     wc = get_cached("welcome_text", "Welcome!").replace("{name}", u.first_name) + "\n" + invisible
     wv = get_cached("welcome_video", "")
     wi = get_cached("welcome_image", WELCOME_IMAGE)
@@ -382,10 +353,9 @@ async def cmd_start(message: Message, state: FSMContext):
     if not sent:
         sent = await message.answer(wc, parse_mode="HTML", protect_content=True) 
     
-    # 🔥 Auto delete in 5 mins aur ref save karo
+    # 🔥 Auto-delete sirf welcome msg ke liye
     schedule_delete(sent, delay=300)
     
-    # Purana ref hatao agar hai
     old_ref = welcome_msg_ref.get(u.id)
     if old_ref:
         try:
@@ -394,19 +364,16 @@ async def cmd_start(message: Message, state: FSMContext):
             pass
     welcome_msg_ref[u.id] = (sent.chat.id, sent.message_id)
     
-    # 3. Har baar Greeting + Plans List INSTANT jayegi
+    # 2. PLANS LIST (Ye delete NAHI hoga)
     g = get_cached("greeting_text", DEFAULT_GREETING).replace("{name}", u.first_name) + "\n" + invisible
     vs = await db.get_videos()
     if vs:
-        msg = await message.answer(g, reply_markup=videos_list_kb(vs), parse_mode="HTML", protect_content=True)
+        await message.answer(g, reply_markup=videos_list_kb(vs), parse_mode="HTML", protect_content=True)
     else:
-        msg = await message.answer(g, parse_mode="HTML", protect_content=True)
+        await message.answer(g, parse_mode="HTML", protect_content=True)
         
-    schedule_delete(msg)
-        
-    # 4. User Menu (keyboard) INSTANT bhejo
-    menu_msg = await message.answer(invisible, reply_markup=user_menu(), protect_content=True)
-    schedule_delete(menu_msg)
+    # 3. USER MENU (Ye bhi delete NAHI hoga)
+    await message.answer(invisible, reply_markup=user_menu(), protect_content=True)
 
 @router.message(Command("admin"))
 async def cmd_admin(message: Message, state: FSMContext):
@@ -415,10 +382,7 @@ async def cmd_admin(message: Message, state: FSMContext):
         return
     await state.clear()
     s = await get_accurate_stats() 
-    await message.answer(
-        format_stats_text(s),
-        reply_markup=admin_menu_kb(), parse_mode="HTML"
-    )
+    await message.answer(format_stats_text(s), reply_markup=admin_menu_kb(), parse_mode="HTML")
 
 @router.message(Command("refresh"))
 async def cmd_refresh(message: Message):
@@ -481,11 +445,10 @@ async def back_list(call: CallbackQuery):
     g = get_cached("greeting_text", DEFAULT_GREETING).replace("{name}", call.from_user.first_name) + "\n" + invisible
     
     if vs:
-        msg = await call.bot.send_message(chat_id=call.from_user.id, text=g, reply_markup=videos_list_kb(vs), parse_mode="HTML", protect_content=True)
+        await call.bot.send_message(chat_id=call.from_user.id, text=g, reply_markup=videos_list_kb(vs), parse_mode="HTML", protect_content=True)
     else:
-        msg = await call.bot.send_message(chat_id=call.from_user.id, text=g, parse_mode="HTML", protect_content=True)
+        await call.bot.send_message(chat_id=call.from_user.id, text=g, parse_mode="HTML", protect_content=True)
     
-    schedule_delete(msg)
     await call.answer()
 
 @router.callback_query(F.data.startswith("view_"))
@@ -495,7 +458,6 @@ async def view_video(call: CallbackQuery):
     except Exception:
         pass
     
-    # 🔥 Plan click karte hi Welcome message/image DELETE karo
     ref = welcome_msg_ref.pop(call.from_user.id, None)
     if ref:
         try:
@@ -680,20 +642,19 @@ async def cancel_order_cb(call: CallbackQuery):
     g = get_cached("greeting_text", DEFAULT_GREETING).replace("{name}", call.from_user.first_name) + "\n" + invisible
     
     if vs:
-        msg = await call.bot.send_message(
+        await call.bot.send_message(
             chat_id=call.from_user.id, 
             text="❌ <b>Order Cancelled</b>\n\n" + g, 
             reply_markup=videos_list_kb(vs), 
             parse_mode="HTML"
         )
     else:
-        msg = await call.bot.send_message(
+        await call.bot.send_message(
             chat_id=call.from_user.id, 
             text="❌ <b>Order Cancelled</b>\n\n" + g, 
             parse_mode="HTML"
         )
     
-    schedule_delete(msg)
     await call.answer("Cancelled")
 
 @router.callback_query(F.data.startswith("paid_"))
@@ -724,19 +685,18 @@ async def cancel_screenshot_cb(call: CallbackQuery, state: FSMContext):
     g = get_cached("greeting_text", DEFAULT_GREETING).replace("{name}", call.from_user.first_name) + "\n" + invisible
     
     if vs:
-        msg = await call.bot.send_message(
+        await call.bot.send_message(
             chat_id=call.from_user.id, 
             text="❌ <b>Cancelled</b>\n\n" + g, 
             reply_markup=videos_list_kb(vs), 
             parse_mode="HTML"
         )
     else:
-        msg = await call.bot.send_message(
+        await call.bot.send_message(
             chat_id=call.from_user.id, 
             text="❌ <b>Cancelled</b>\n\n" + g, 
             parse_mode="HTML"
         )
-    schedule_delete(msg)
     await call.answer("Cancelled")
 
 @router.message(ScreenshotUpload.waiting, F.photo)
@@ -860,7 +820,6 @@ async def banned_report_receive(message: Message, state: FSMContext):
 # ==================== ADMIN APPROVE / REJECT ====================
 @router.callback_query(F.data.startswith("appr_"))
 async def approve(call: CallbackQuery):
-    global TOTAL_USERS_OFFSET
     if not is_admin_cached(call.from_user.id):
         await call.answer("Only admin", show_alert=True)
         return
@@ -886,13 +845,17 @@ async def approve(call: CallbackQuery):
 
     async def send_to_buyer():
         try:
-            await call.bot.send_message(uid, f"✅ <b>Order #{oid} Approved!</b>\n\n🎬 {v[1]} ab aapka hai.\n📦 <b>My Purchases</b> me jaake watch karo.", parse_mode="HTML", reply_markup=user_menu())
+            await call.bot.send_message(
+                uid, 
+                f"✅ <b>Order #{oid} Approved!</b>\n\n🎬 {v[1]} ab aapka hai.\n📦 <b>My Purchases</b> me jaake watch karo.", 
+                parse_mode="HTML", 
+                reply_markup=user_menu()
+            )
             await send_main_content(call.bot, uid, v[5], v[6], v[1])
         except Exception as e:
             logging.error(f"User notify failed: {e}")
     
     async def send_promo_broadcast():
-        global TOTAL_USERS_OFFSET
         users = await db.all_users()
         unique_users = list(set(users))
         
@@ -911,43 +874,41 @@ async def approve(call: CallbackQuery):
             
         promo_kb = InlineKeyboardMarkup(inline_keyboard=promo_rows)
         
-        batch_size = 30
+        batch_size = 10
         failed_users = []
         
-        async def send_promo(u_id):
-            try:
-                if ss_id:
-                    await asyncio.wait_for(
-                        call.bot.send_photo(u_id, photo=ss_id, caption=promo_text, reply_markup=promo_kb, parse_mode="HTML"), 
-                        timeout=5.0
-                    )
-                else:
-                    await asyncio.wait_for(
-                        call.bot.send_message(u_id, promo_text, reply_markup=promo_kb, parse_mode="HTML"), 
-                        timeout=5.0
-                    )
-                return True
-            except Exception:
-                return False
+        async def send_promo_with_retry(u_id):
+            for attempt in range(2):
+                try:
+                    if ss_id:
+                        await asyncio.wait_for(
+                            call.bot.send_photo(u_id, photo=ss_id, caption=promo_text, reply_markup=promo_kb, parse_mode="HTML"), 
+                            timeout=7.0
+                        )
+                    else:
+                        await asyncio.wait_for(
+                            call.bot.send_message(u_id, promo_text, reply_markup=promo_kb, parse_mode="HTML"), 
+                            timeout=7.0
+                        )
+                    return True
+                except Exception as e:
+                    if attempt == 1:
+                        return False
+                    await asyncio.sleep(2)
+            return False
 
         for i in range(0, len(unique_users), batch_size):
             batch = unique_users[i:i+batch_size]
-            results = await asyncio.gather(*[send_promo(u_id) for u_id in batch])
+            results = await asyncio.gather(*[send_promo_with_retry(u_id) for u_id in batch])
             
             for u_id, success in zip(batch, results):
                 if not success:
                     failed_users.append(u_id)
                     
-            await asyncio.sleep(1.0) 
+            await asyncio.sleep(1.5) 
 
         if failed_users:
-            try:
-                await db.delete_bulk_users(failed_users)
-                TOTAL_USERS_OFFSET += len(failed_users)
-                await set_setting_cached("total_users_offset", str(TOTAL_USERS_OFFSET))
-                logging.info(f"Promo: Deleted {len(failed_users)} dead users.")
-            except Exception as e:
-                logging.error(f"Promo delete failed: {e}")
+            logging.info(f"Promo: {len(failed_users)} users ko message nahi gaya (shayad bot block hai). Inko database se delete NAHI kiya gaya.")
 
     asyncio.create_task(send_to_buyer())
     asyncio.create_task(send_promo_broadcast())
@@ -1031,7 +992,6 @@ async def pending_payments(message: Message):
 
 @router.callback_query(F.data == "bulk_appr")
 async def bulk_approve(call: CallbackQuery):
-    global TOTAL_USERS_OFFSET
     if not is_admin_cached(call.from_user.id): return
     await call.message.edit_text("⏳ Saare pending orders approve ho rahe hain...")
     
@@ -1063,7 +1023,6 @@ async def bulk_approve(call: CallbackQuery):
         asyncio.create_task(send_file(uid, v, oid))
         
         async def send_promo_broadcast(v_data, ss_id, o_id):
-            global TOTAL_USERS_OFFSET
             users = await db.all_users()
             unique_users = list(set(users))
             
@@ -1077,36 +1036,35 @@ async def bulk_approve(call: CallbackQuery):
             promo_rows = [[InlineKeyboardButton(text=f"Buy {pv[1]} — ₹{pv[2]}{f' / {pv[3]}' if pv[3] else ''}", callback_data=f"view_{pv[0]}")] for pv in all_vs]
             promo_kb = InlineKeyboardMarkup(inline_keyboard=promo_rows)
             
-            batch_size = 30
+            batch_size = 10
             failed_users = []
             
-            async def send_promo(u_id):
-                try:
-                    if ss_id:
-                        await asyncio.wait_for(call.bot.send_photo(u_id, photo=ss_id, caption=promo_text, reply_markup=promo_kb, parse_mode="HTML"), timeout=5.0)
-                    else:
-                        await asyncio.wait_for(call.bot.send_message(u_id, promo_text, reply_markup=promo_kb, parse_mode="HTML"), timeout=5.0)
-                    return True
-                except Exception:
-                    return False
+            async def send_promo_with_retry(u_id):
+                for attempt in range(2):
+                    try:
+                        if ss_id:
+                            await asyncio.wait_for(call.bot.send_photo(u_id, photo=ss_id, caption=promo_text, reply_markup=promo_kb, parse_mode="HTML"), timeout=7.0)
+                        else:
+                            await asyncio.wait_for(call.bot.send_message(u_id, promo_text, reply_markup=promo_kb, parse_mode="HTML"), timeout=7.0)
+                        return True
+                    except Exception:
+                        if attempt == 1:
+                            return False
+                        await asyncio.sleep(2)
+                return False
 
             for i in range(0, len(unique_users), batch_size):
                 batch = unique_users[i:i+batch_size]
-                results = await asyncio.gather(*[send_promo(u_id) for u_id in batch])
+                results = await asyncio.gather(*[send_promo_with_retry(u_id) for u_id in batch])
                 
                 for u_id, success in zip(batch, results):
                     if not success:
                         failed_users.append(u_id)
                         
-                await asyncio.sleep(1.0) 
+                await asyncio.sleep(1.5) 
 
             if failed_users:
-                try:
-                    await db.delete_bulk_users(failed_users)
-                    TOTAL_USERS_OFFSET += len(failed_users)
-                    await set_setting_cached("total_users_offset", str(TOTAL_USERS_OFFSET))
-                except Exception as e:
-                    logging.error(f"Promo delete failed: {e}")
+                logging.info(f"Promo: {len(failed_users)} users ko message nahi gaya (shayad bot block hai). Inko database se delete NAHI kiya gaya.")
 
         asyncio.create_task(send_promo_broadcast(v, ss_id, oid))
         approved_count += 1
@@ -1632,7 +1590,7 @@ async def del_product(call: CallbackQuery):
 @router.message(F.text == "📊 Stats")
 async def stats_cmd(message: Message):
     if not is_admin_cached(message.from_user.id): return
-    s = await get_accurate_stats() # 🔥 Yahan change kiya
+    s = await get_accurate_stats() 
     await message.answer(format_stats_text(s), parse_mode="HTML")
 
 @router.message(F.text == "📢 Broadcast")
@@ -1643,7 +1601,6 @@ async def bc_start(message: Message, state: FSMContext):
 
 @router.message(Broadcast.msg)
 async def bc_send(message: Message, state: FSMContext):
-    global TOTAL_USERS_OFFSET
     await state.clear()
     users = await db.all_users()
     unique_users = list(set(users)) 
@@ -1652,14 +1609,18 @@ async def bc_send(message: Message, state: FSMContext):
     
     ok = 0
     failed_users = [] 
-    batch_size = 30 
+    batch_size = 20 
     
     async def send_msg(uid):
-        try:
-            await asyncio.wait_for(message.copy_to(uid), timeout=3.0)
-            return True
-        except Exception:
-            return False
+        for attempt in range(2):
+            try:
+                await asyncio.wait_for(message.copy_to(uid), timeout=5.0)
+                return True
+            except Exception:
+                if attempt == 1:
+                    return False
+                await asyncio.sleep(2)
+        return False
 
     for i in range(0, len(unique_users), batch_size):
         batch = unique_users[i:i+batch_size]
@@ -1671,17 +1632,13 @@ async def bc_send(message: Message, state: FSMContext):
             else:
                 failed_users.append(uid)
         
-        await asyncio.sleep(1.0) 
+        await asyncio.sleep(1.5) 
 
+    # 🔥 Failed users ko database se delete NAHI karenge (Total Users safe rahenge)
     delete_msg = ""
     if failed_users:
-        try:
-            await db.delete_bulk_users(failed_users)
-            TOTAL_USERS_OFFSET += len(failed_users)
-            await set_setting_cached("total_users_offset", str(TOTAL_USERS_OFFSET))
-            delete_msg = f"\n\n🗑 <b>Deleted {len(failed_users)} inactive users.</b>"
-        except Exception as e:
-            logging.error(f"Delete failed: {e}")
+        logging.info(f"Broadcast: {len(failed_users)} users ko message nahi gaya. Inko database se delete NAHI kiya gaya.")
+        delete_msg = f"\n\n⚠️ <b>{len(failed_users)} inactive users ko message nahi gaya (par unhe delete nahi kiya gaya).</b>"
 
     await message.answer(f"✅ Fast Broadcast Complete!\n\n✅ Sent: {ok}\n❌ Failed: {len(failed_users)}{delete_msg}", reply_markup=admin_menu_kb())
 
