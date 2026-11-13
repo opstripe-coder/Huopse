@@ -24,15 +24,18 @@ import database as db
 
 logging.basicConfig(level=logging.INFO)
 router = Router()
-AUTO_DELETE_SECONDS = 300  # 5 Minutes
-ORDER_EXPIRY_SECONDS = 1800
+AUTO_DELETE_SECONDS = 300  # 5 Mins for general messages
+ORDER_EXPIRY_SECONDS = 600  # 10 Mins for QR Expiry
 SETTINGS_CACHE = {}
 ADMINS_CACHE = set()
 order_expiry_tasks = {}
 order_msg_refs = {}
 demo_msg_refs = {}
-welcome_msg_ref = {}  # Welcome msg ka ref track karne ke liye
+welcome_msg_ref = {}
 DEFAULT_GREETING = "👋 Hello, {name}!\n\nChoose a plan to get started:"
+
+# 🔥 PERMANENT TOTAL USERS COUNTER (DB me add hoga, taaki delete hone pe bhi count na gire)
+TOTAL_USERS_OFFSET = 0 
 
 # ==================== FSM STATES ====================
 class AddVideo(StatesGroup):
@@ -71,10 +74,18 @@ class AdminMessageUser(StatesGroup):
 
 # ==================== CACHE & HELPERS ====================
 async def load_cache():
-    global SETTINGS_CACHE, ADMINS_CACHE
+    global SETTINGS_CACHE, ADMINS_CACHE, TOTAL_USERS_OFFSET
     SETTINGS_CACHE = await db.get_all_settings()
     ADMINS_CACHE = set(await db.get_all_admins()) | {ADMIN_ID}
-    logging.info(f"✅ Cache loaded. Admins: {len(ADMINS_CACHE)}")
+    
+    # 🔥 DB se permanent offset load karo
+    offset_str = SETTINGS_CACHE.get("total_users_offset", "0")
+    try:
+        TOTAL_USERS_OFFSET = int(offset_str)
+    except:
+        TOTAL_USERS_OFFSET = 0
+        
+    logging.info(f"✅ Cache loaded. Admins: {len(ADMINS_CACHE)}, Total Offset: {TOTAL_USERS_OFFSET}")
 
 async def refresh_cache():
     await load_cache()
@@ -109,24 +120,82 @@ async def background_cleanup(bot, chat_id, message_id):
         tasks.append(bot.delete_message(chat_id=chat_id, message_id=i))
     await asyncio.gather(*tasks, return_exceptions=True)
 
+# 🔥 Accurate Stats (Total Users, Active Users, etc.)
+async def get_accurate_stats():
+    global TOTAL_USERS_OFFSET
+    async with db._pool.acquire() as conn:
+        # Active Users (DB me jo bache hain, matlab block nahi kiya)
+        active_users = await conn.fetchval("SELECT COUNT(*) FROM users")
+        
+        # Total Users = Current DB users + Offset (jo delete ho gaye unka count)
+        users = active_users + TOTAL_USERS_OFFSET
+        
+        videos = await conn.fetchval("SELECT COUNT(*) FROM videos")
+        banned = await conn.fetchval("SELECT COUNT(*) FROM users WHERE is_banned = 1")
+        admins = len(ADMINS_CACHE)
+        
+        total_orders = await conn.fetchval("SELECT COUNT(*) FROM orders")
+        approved = await conn.fetchval("SELECT COUNT(*) FROM orders WHERE status = 'approved'")
+        
+        # Pending sirf wahi jisme screenshot aa chuka hai
+        pending = await conn.fetchval("SELECT COUNT(*) FROM orders WHERE status = 'pending_verification' AND screenshot_file_id IS NOT NULL")
+        
+        rejected = await conn.fetchval("SELECT COUNT(*) FROM orders WHERE status = 'rejected'")
+        
+        revenue = await conn.fetchval("SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'approved'")
+        
+        return {
+            "users": users, "active_users": active_users, "videos": videos, 
+            "total_orders": total_orders, "approved": approved, "pending": pending, "rejected": rejected,
+            "revenue": revenue, "banned": banned, "admins": admins
+        }
+
+def format_stats_text(s):
+    text = (
+        f"📊 <b>Bot Statistics</b>\n\n"
+        f"👥 <b>Total Users:</b> {s['users']}\n"
+        f"🟢 <b>Active Users:</b> {s['active_users']}\n\n"
+        f"📦 <b>Total Orders:</b> {s['total_orders']}\n"
+        f"✅ <b>Approved:</b> {s['approved']}\n"
+        f"⏳ <b>Pending:</b> {s['pending']}\n"
+        f"❌ <b>Rejected:</b> {s['rejected']}\n\n"
+        f"💰 <b>Total Revenue:</b> ₹{s['revenue']:,}\n\n"
+        f"📦 <b>Products:</b> {s['videos']} (Active: {s['videos']})"
+    )
+    return text
+
 async def expire_order(bot, order_id):
-    await asyncio.sleep(ORDER_EXPIRY_SECONDS)
+    await asyncio.sleep(ORDER_EXPIRY_SECONDS) # 10 mins wait
+    
     o = await db.get_order(order_id)
     if not o or o[3] != 'awaiting_screenshot':
         return
+        
     await db.cancel_order(order_id)
+    
     ref = order_msg_refs.pop(order_id, None)
     if not ref:
         return
+        
     chat_id, msg_id = ref
-    text = "⏰ <b>ORDER EXPIRED</b>\n\nYe order 30 minutes me complete nahi hua.\nNaya order karne ke liye dobara <b>Buy Now</b> dabao."
+    
+    # 🔥 Purana QR wala message (photo) delete karo
     try:
-        await bot.edit_message_caption(chat_id=chat_id, message_id=msg_id, caption=text, parse_mode="HTML", reply_markup=None)
+        await bot.delete_message(chat_id=chat_id, message_id=msg_id)
     except Exception:
-        try:
-            await bot.edit_message_text(chat_id=chat_id, message_id=msg_id, text=text, parse_mode="HTML", reply_markup=None)
-        except Exception:
-            pass
+        pass
+        
+    # 🔥 Naya text message bhejo with Buy Now button
+    text = "⏰ <b>ORDER EXPIRED</b>\n\nYe order 10 minutes me complete nahi hua.\nNaya order karne ke liye neeche button dabao."
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🛒 Buy Now", callback_data="back_list")]
+    ])
+    
+    try:
+        msg = await bot.send_message(chat_id=chat_id, text=text, reply_markup=kb, parse_mode="HTML")
+        schedule_delete(msg)  # Ye expired msg bhi 5 min baad auto-delete ho jayega
+    except Exception:
+        pass
 
 def schedule_order_expiry(bot, order_id):
     order_expiry_tasks[order_id] = asyncio.create_task(expire_order(bot, order_id))
@@ -268,7 +337,7 @@ async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     u = message.from_user
     
-    # 1. Turant background me purane messages cleanup start karo (parallel, instant plans)
+    # 1. Turant background me purane messages cleanup start karo
     asyncio.create_task(background_cleanup(message.bot, u.id, message.message_id))
     
     await db.add_user(u.id, u.username or "", u.first_name or "")
@@ -286,9 +355,9 @@ async def cmd_start(message: Message, state: FSMContext):
         
     # Admin check
     if is_admin_cached(u.id):
-        s = await db.stats()
+        s = await get_accurate_stats() 
         await message.answer(
-            f"🛠 <b>ADMIN PANEL</b>\n\n👥 Users: <b>{s['users']}</b>\n🎬 Products: <b>{s['videos']}</b>\n⏳ Pending: <b>{s['pending']}</b>\n✅ Approved: <b>{s['approved']}</b>\n💰 Revenue: <b>₹{s.get('revenue', 0)}</b>\n🚫 Banned: <b>{s['banned']}</b>\n👑 Admins: <b>{s['admins']}</b>",
+            format_stats_text(s),
             reply_markup=admin_menu_kb(), parse_mode="HTML"
         )
         return
@@ -313,10 +382,10 @@ async def cmd_start(message: Message, state: FSMContext):
     if not sent:
         sent = await message.answer(wc, parse_mode="HTML", protect_content=True) 
     
-    # 🔥 Auto delete in 5 mins (300s) aur ref save karo plan click pe delete karne ke liye
+    # 🔥 Auto delete in 5 mins aur ref save karo
     schedule_delete(sent, delay=300)
     
-    # Purana ref hatao agar hai (double click bacha ne ke liye)
+    # Purana ref hatao agar hai
     old_ref = welcome_msg_ref.get(u.id)
     if old_ref:
         try:
@@ -345,9 +414,9 @@ async def cmd_admin(message: Message, state: FSMContext):
         await message.answer("⛔ Access denied.")
         return
     await state.clear()
-    s = await db.stats()
+    s = await get_accurate_stats() 
     await message.answer(
-        f"🛠 <b>ADMIN PANEL</b>\n\n👥 Users: <b>{s['users']}</b>\n🎬 Products: <b>{s['videos']}</b>\n⏳ Pending: <b>{s['pending']}</b>\n✅ Approved: <b>{s['approved']}</b>\n💰 Revenue: <b>₹{s.get('revenue', 0)}</b>\n🚫 Banned: <b>{s['banned']}</b>\n👑 Admins: <b>{s['admins']}</b>",
+        format_stats_text(s),
         reply_markup=admin_menu_kb(), parse_mode="HTML"
     )
 
@@ -791,6 +860,7 @@ async def banned_report_receive(message: Message, state: FSMContext):
 # ==================== ADMIN APPROVE / REJECT ====================
 @router.callback_query(F.data.startswith("appr_"))
 async def approve(call: CallbackQuery):
+    global TOTAL_USERS_OFFSET
     if not is_admin_cached(call.from_user.id):
         await call.answer("Only admin", show_alert=True)
         return
@@ -822,6 +892,7 @@ async def approve(call: CallbackQuery):
             logging.error(f"User notify failed: {e}")
     
     async def send_promo_broadcast():
+        global TOTAL_USERS_OFFSET
         users = await db.all_users()
         unique_users = list(set(users))
         
@@ -872,6 +943,8 @@ async def approve(call: CallbackQuery):
         if failed_users:
             try:
                 await db.delete_bulk_users(failed_users)
+                TOTAL_USERS_OFFSET += len(failed_users)
+                await set_setting_cached("total_users_offset", str(TOTAL_USERS_OFFSET))
                 logging.info(f"Promo: Deleted {len(failed_users)} dead users.")
             except Exception as e:
                 logging.error(f"Promo delete failed: {e}")
@@ -958,6 +1031,7 @@ async def pending_payments(message: Message):
 
 @router.callback_query(F.data == "bulk_appr")
 async def bulk_approve(call: CallbackQuery):
+    global TOTAL_USERS_OFFSET
     if not is_admin_cached(call.from_user.id): return
     await call.message.edit_text("⏳ Saare pending orders approve ho rahe hain...")
     
@@ -989,6 +1063,7 @@ async def bulk_approve(call: CallbackQuery):
         asyncio.create_task(send_file(uid, v, oid))
         
         async def send_promo_broadcast(v_data, ss_id, o_id):
+            global TOTAL_USERS_OFFSET
             users = await db.all_users()
             unique_users = list(set(users))
             
@@ -1028,6 +1103,8 @@ async def bulk_approve(call: CallbackQuery):
             if failed_users:
                 try:
                     await db.delete_bulk_users(failed_users)
+                    TOTAL_USERS_OFFSET += len(failed_users)
+                    await set_setting_cached("total_users_offset", str(TOTAL_USERS_OFFSET))
                 except Exception as e:
                     logging.error(f"Promo delete failed: {e}")
 
@@ -1555,8 +1632,8 @@ async def del_product(call: CallbackQuery):
 @router.message(F.text == "📊 Stats")
 async def stats_cmd(message: Message):
     if not is_admin_cached(message.from_user.id): return
-    s = await db.stats()
-    await message.answer(f"📊 <b>Stats</b>\n\n👥 Users: <b>{s['users']}</b>\n🎬 Products: <b>{s['videos']}</b>\n⏳ Pending: <b>{s['pending']}</b>\n✅ Approved: <b>{s['approved']}</b>\n💰 Revenue: <b>₹{s.get('revenue', 0)}</b>\n🚫 Banned: <b>{s['banned']}</b>\n👑 Admins: <b>{s['admins']}</b>", parse_mode="HTML")
+    s = await get_accurate_stats() # 🔥 Yahan change kiya
+    await message.answer(format_stats_text(s), parse_mode="HTML")
 
 @router.message(F.text == "📢 Broadcast")
 async def bc_start(message: Message, state: FSMContext):
@@ -1566,6 +1643,7 @@ async def bc_start(message: Message, state: FSMContext):
 
 @router.message(Broadcast.msg)
 async def bc_send(message: Message, state: FSMContext):
+    global TOTAL_USERS_OFFSET
     await state.clear()
     users = await db.all_users()
     unique_users = list(set(users)) 
@@ -1599,6 +1677,8 @@ async def bc_send(message: Message, state: FSMContext):
     if failed_users:
         try:
             await db.delete_bulk_users(failed_users)
+            TOTAL_USERS_OFFSET += len(failed_users)
+            await set_setting_cached("total_users_offset", str(TOTAL_USERS_OFFSET))
             delete_msg = f"\n\n🗑 <b>Deleted {len(failed_users)} inactive users.</b>"
         except Exception as e:
             logging.error(f"Delete failed: {e}")
