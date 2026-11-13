@@ -24,15 +24,14 @@ import database as db
 
 logging.basicConfig(level=logging.INFO)
 router = Router()
-AUTO_DELETE_SECONDS = 300
+AUTO_DELETE_SECONDS = 300  # 5 Minutes
 ORDER_EXPIRY_SECONDS = 1800
 SETTINGS_CACHE = {}
 ADMINS_CACHE = set()
 order_expiry_tasks = {}
 order_msg_refs = {}
 demo_msg_refs = {}
-welcome_msg_ref = {}
-NEW_USERS_CACHE = set()  # 🔥 NAYA: Pehli baar aane wale users track karne ke liye
+welcome_msg_ref = {}  # Welcome msg ka ref track karne ke liye
 DEFAULT_GREETING = "👋 Hello, {name}!\n\nChoose a plan to get started:"
 
 # ==================== FSM STATES ====================
@@ -102,6 +101,13 @@ async def auto_delete(bot, chat_id, message_id, delay=AUTO_DELETE_SECONDS):
 
 def schedule_delete(message, delay=AUTO_DELETE_SECONDS):
     asyncio.create_task(auto_delete(message.bot, message.chat.id, message.message_id, delay))
+
+# 🔥 Background Parallel Delete (Instant Cleanup for /start old messages)
+async def background_cleanup(bot, chat_id, message_id):
+    tasks = []
+    for i in range(message_id - 1, message_id - 50, -1):
+        tasks.append(bot.delete_message(chat_id=chat_id, message_id=i))
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 async def expire_order(bot, order_id):
     await asyncio.sleep(ORDER_EXPIRY_SECONDS)
@@ -262,14 +268,9 @@ async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     u = message.from_user
     
-    # 🔥 1. Purane chat clear karo (50 messages tak)
-    for i in range(message.message_id - 1, message.message_id - 50, -1):
-        try:
-            await message.bot.delete_message(chat_id=u.id, message_id=i)
-        except Exception:
-            pass
-
-    # User ko DB me save karo
+    # 1. Turant background me purane messages cleanup start karo (parallel, instant plans)
+    asyncio.create_task(background_cleanup(message.bot, u.id, message.message_id))
+    
     await db.add_user(u.id, u.username or "", u.first_name or "")
     
     # Ban check
@@ -294,36 +295,37 @@ async def cmd_start(message: Message, state: FSMContext):
 
     invisible = "​" 
     
-    # 🔥 2. Check karo user naya hai ya purana
-    is_first_time = u.id not in NEW_USERS_CACHE
+    # 🔥 2. HAR BAAR Welcome Message + Photo/Video bhejna hai
+    wc = get_cached("welcome_text", "Welcome!").replace("{name}", u.first_name) + "\n" + invisible
+    wv = get_cached("welcome_video", "")
+    wi = get_cached("welcome_image", WELCOME_IMAGE)
+    sent = None
+    if wv:
+        try:
+            sent = await message.answer_video(video=wv, caption=wc, parse_mode="HTML", protect_content=True)
+        except Exception:
+            pass
+    if not sent and wi:
+        try:
+            sent = await message.answer_photo(photo=wi, caption=wc, parse_mode="HTML", protect_content=True)
+        except Exception:
+            pass
+    if not sent:
+        sent = await message.answer(wc, parse_mode="HTML", protect_content=True) 
     
-    if is_first_time:
-        # Sirf pehli baar Welcome Message + Photo/Video bhejna hai
-        wc = get_cached("welcome_text", "Welcome!").replace("{name}", u.first_name) + "\n" + invisible
-        wv = get_cached("welcome_video", "")
-        wi = get_cached("welcome_image", WELCOME_IMAGE)
-        sent = None
-        if wv:
-            try:
-                sent = await message.answer_video(video=wv, caption=wc, parse_mode="HTML", protect_content=True)
-            except Exception:
-                pass
-        if not sent and wi:
-            try:
-                sent = await message.answer_photo(photo=wi, caption=wc, parse_mode="HTML", protect_content=True)
-            except Exception:
-                pass
-        if not sent:
-            sent = await message.answer(wc, parse_mode="HTML", protect_content=True) 
-        
-        # Auto delete aur ref save karo
-        schedule_delete(sent)
-        welcome_msg_ref[u.id] = (sent.chat.id, sent.message_id)
-        
-        # User ko cache me daal do taaki agli baar welcome msg skip ho
-        NEW_USERS_CACHE.add(u.id)
+    # 🔥 Auto delete in 5 mins (300s) aur ref save karo plan click pe delete karne ke liye
+    schedule_delete(sent, delay=300)
     
-    # 🔥 3. Har baar Greeting + Plans List jayegi
+    # Purana ref hatao agar hai (double click bacha ne ke liye)
+    old_ref = welcome_msg_ref.get(u.id)
+    if old_ref:
+        try:
+            await message.bot.delete_message(chat_id=old_ref[0], message_id=old_ref[1])
+        except Exception:
+            pass
+    welcome_msg_ref[u.id] = (sent.chat.id, sent.message_id)
+    
+    # 3. Har baar Greeting + Plans List INSTANT jayegi
     g = get_cached("greeting_text", DEFAULT_GREETING).replace("{name}", u.first_name) + "\n" + invisible
     vs = await db.get_videos()
     if vs:
@@ -333,7 +335,7 @@ async def cmd_start(message: Message, state: FSMContext):
         
     schedule_delete(msg)
         
-    # 🔥 4. User Menu (keyboard) bhejo
+    # 4. User Menu (keyboard) INSTANT bhejo
     menu_msg = await message.answer(invisible, reply_markup=user_menu(), protect_content=True)
     schedule_delete(menu_msg)
 
@@ -387,13 +389,11 @@ async def how_to_buy_text_handler(call: CallbackQuery):
 
 @router.callback_query(F.data == "back_list")
 async def back_list(call: CallbackQuery):
-    # 🔥 FIX 1: Current plan detail message delete karo
     try:
         await call.message.delete()
     except Exception:
         pass
     
-    # 🔥 FIX 2: Saare demos (media groups) delete karo jo view_video me bheje the
     keys_to_remove = []
     for (uid, v_id), refs in demo_msg_refs.items():
         if uid == call.from_user.id:
@@ -416,19 +416,17 @@ async def back_list(call: CallbackQuery):
     else:
         msg = await call.bot.send_message(chat_id=call.from_user.id, text=g, parse_mode="HTML", protect_content=True)
     
-    # ✅ FIX 3: Naya plans list bhi auto delete karo
     schedule_delete(msg)
     await call.answer()
 
 @router.callback_query(F.data.startswith("view_"))
 async def view_video(call: CallbackQuery):
-    # 🔥 FIX 4: Plans list wale message ko delete karo
     try:
         await call.message.delete()
     except Exception:
         pass
     
-    # 🔥 FIX 5: Welcome msg/image ko bhi delete karo jab user plan select kare
+    # 🔥 Plan click karte hi Welcome message/image DELETE karo
     ref = welcome_msg_ref.pop(call.from_user.id, None)
     if ref:
         try:
@@ -451,7 +449,6 @@ async def view_video(call: CallbackQuery):
         except Exception:
             demos = []
 
-        # 🔥 FIX 6: Agar is user ka pehle se koi demo ref hai (kisi aur product ka), delete karo
         old_refs = demo_msg_refs.pop((call.from_user.id, vid), [])
         for chat_id, msg_id in old_refs:
             try:
@@ -519,13 +516,11 @@ async def send_main_content(bot, chat_id, main_type, main_content, title):
 async def buy_video(call: CallbackQuery):
     vid = int(call.data.split("_")[1])
     
-    # 🔥 Plan detail wale message ko delete karo
     try:
         await call.message.delete()
     except Exception:
         pass
     
-    # 🔥 FIX 7: Saare demos delete karo is product ke
     refs = demo_msg_refs.pop((call.from_user.id, vid), [])
     for chat_id, msg_id in refs:
         try:
@@ -606,13 +601,11 @@ async def cancel_order_cb(call: CallbackQuery):
     cancel_order_expiry(order_id)
     order_msg_refs.pop(order_id, None)
     
-    # QR wala message delete karo
     try:
         await call.message.delete()
     except Exception:
         pass
     
-    # Wapas plans list bhejo
     vs = await db.get_videos()
     invisible = "​"
     g = get_cached("greeting_text", DEFAULT_GREETING).replace("{name}", call.from_user.first_name) + "\n" + invisible
@@ -640,7 +633,6 @@ async def paid_clicked(call: CallbackQuery, state: FSMContext):
     await state.update_data(screenshot_order=order_id)
     await state.set_state(ScreenshotUpload.waiting)
     
-    # 🔥 QR wala message delete karo
     try:
         await call.message.delete()
     except Exception:
@@ -653,13 +645,11 @@ async def paid_clicked(call: CallbackQuery, state: FSMContext):
 async def cancel_screenshot_cb(call: CallbackQuery, state: FSMContext):
     await state.clear()
     
-    # 1. Screenshot wala message delete karo
     try:
         await call.message.delete()
     except Exception:
         pass
     
-    # 2. Wapas plans list bhejo
     vs = await db.get_videos()
     invisible = "​"
     g = get_cached("greeting_text", DEFAULT_GREETING).replace("{name}", call.from_user.first_name) + "\n" + invisible
