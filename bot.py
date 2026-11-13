@@ -304,16 +304,23 @@ async def cmd_start(message: Message, state: FSMContext):
             pass
     if not sent:
         sent = await message.answer(wc, parse_mode="HTML", protect_content=True) 
+    
+    # ✅ FIX: Welcome message delete karo
     schedule_delete(sent)
     
     g = get_cached("greeting_text", DEFAULT_GREETING).replace("{name}", u.first_name) + "\n" + invisible
     vs = await db.get_videos()
     if vs:
-        await message.answer(g, reply_markup=videos_list_kb(vs), parse_mode="HTML", protect_content=True)
+        msg = await message.answer(g, reply_markup=videos_list_kb(vs), parse_mode="HTML", protect_content=True)
     else:
-        await message.answer(g, parse_mode="HTML", protect_content=True)
+        msg = await message.answer(g, parse_mode="HTML", protect_content=True)
         
-    await message.answer(invisible, reply_markup=user_menu(), protect_content=True)
+    # ✅ FIX: Greeting / plans list wala message bhi delete karo
+    schedule_delete(msg)
+        
+    menu_msg = await message.answer(invisible, reply_markup=user_menu(), protect_content=True)
+    # ✅ FIX: User Menu bhi auto-delete karo taaki chat clean rahe
+    schedule_delete(menu_msg)
 
 @router.message(Command("admin"))
 async def cmd_admin(message: Message, state: FSMContext):
@@ -365,20 +372,37 @@ async def how_to_buy_text_handler(call: CallbackQuery):
 
 @router.callback_query(F.data == "back_list")
 async def back_list(call: CallbackQuery):
-    # Plan message delete karo
+    # 🔥 FIX 1: Current plan detail message delete karo
     try:
         await call.message.delete()
-    except:
+    except Exception:
         pass
     
+    # 🔥 FIX 2: Saare demos (media groups) delete karo jo view_video me bheje the
+    keys_to_remove = []
+    for (uid, v_id), refs in demo_msg_refs.items():
+        if uid == call.from_user.id:
+            for chat_id, msg_id in refs:
+                try:
+                    await call.bot.delete_message(chat_id=chat_id, message_id=msg_id)
+                except Exception:
+                    pass
+            keys_to_remove.append((uid, v_id))
+    
+    for k in keys_to_remove:
+        demo_msg_refs.pop(k, None)
+
     vs = await db.get_videos()
     invisible = "​"
     g = get_cached("greeting_text", DEFAULT_GREETING).replace("{name}", call.from_user.first_name) + "\n" + invisible
     
     if vs:
-        await call.bot.send_message(chat_id=call.from_user.id, text=g, reply_markup=videos_list_kb(vs), parse_mode="HTML", protect_content=True)
+        msg = await call.bot.send_message(chat_id=call.from_user.id, text=g, reply_markup=videos_list_kb(vs), parse_mode="HTML", protect_content=True)
     else:
-        await call.bot.send_message(chat_id=call.from_user.id, text=g, parse_mode="HTML", protect_content=True)
+        msg = await call.bot.send_message(chat_id=call.from_user.id, text=g, parse_mode="HTML", protect_content=True)
+    
+    # ✅ FIX 3: Naya plans list bhi auto delete karo
+    schedule_delete(msg)
     await call.answer()
 
 @router.callback_query(F.data.startswith("view_"))
@@ -403,6 +427,14 @@ async def view_video(call: CallbackQuery):
             demos = json.loads(demos_json) if demos_json else []
         except Exception:
             demos = []
+
+        # 🔥 FIX: Agar is user ka pehle se koi demo ref hai (kisi aur product ka), delete karo
+        old_refs = demo_msg_refs.pop((call.from_user.id, vid), [])
+        for chat_id, msg_id in old_refs:
+            try:
+                await call.bot.delete_message(chat_id=chat_id, message_id=msg_id)
+            except Exception:
+                pass
         
         if demos:
             media = []
@@ -470,6 +502,7 @@ async def buy_video(call: CallbackQuery):
     except Exception:
         pass
     
+    # 🔥 FIX: Saare demos delete karo is product ke
     refs = demo_msg_refs.pop((call.from_user.id, vid), [])
     for chat_id, msg_id in refs:
         try:
@@ -562,18 +595,20 @@ async def cancel_order_cb(call: CallbackQuery):
     g = get_cached("greeting_text", DEFAULT_GREETING).replace("{name}", call.from_user.first_name) + "\n" + invisible
     
     if vs:
-        await call.bot.send_message(
+        msg = await call.bot.send_message(
             chat_id=call.from_user.id, 
             text="❌ <b>Order Cancelled</b>\n\n" + g, 
             reply_markup=videos_list_kb(vs), 
             parse_mode="HTML"
         )
     else:
-        await call.bot.send_message(
+        msg = await call.bot.send_message(
             chat_id=call.from_user.id, 
             text="❌ <b>Order Cancelled</b>\n\n" + g, 
             parse_mode="HTML"
         )
+    
+    schedule_delete(msg)
     await call.answer("Cancelled")
 
 @router.callback_query(F.data.startswith("paid_"))
@@ -607,18 +642,19 @@ async def cancel_screenshot_cb(call: CallbackQuery, state: FSMContext):
     g = get_cached("greeting_text", DEFAULT_GREETING).replace("{name}", call.from_user.first_name) + "\n" + invisible
     
     if vs:
-        await call.bot.send_message(
+        msg = await call.bot.send_message(
             chat_id=call.from_user.id, 
             text="❌ <b>Cancelled</b>\n\n" + g, 
             reply_markup=videos_list_kb(vs), 
             parse_mode="HTML"
         )
     else:
-        await call.bot.send_message(
+        msg = await call.bot.send_message(
             chat_id=call.from_user.id, 
             text="❌ <b>Cancelled</b>\n\n" + g, 
             parse_mode="HTML"
         )
+    schedule_delete(msg)
     await call.answer("Cancelled")
 
 @router.message(ScreenshotUpload.waiting, F.photo)
