@@ -365,10 +365,10 @@ async def how_to_buy_text_handler(call: CallbackQuery):
 
 @router.callback_query(F.data == "back_list")
 async def back_list(call: CallbackQuery):
-    # 🔥 Purana plan msg delete karo
+    # Plan message delete karo
     try:
         await call.message.delete()
-    except Exception:
+    except:
         pass
     
     vs = await db.get_videos()
@@ -550,13 +550,13 @@ async def cancel_order_cb(call: CallbackQuery):
     cancel_order_expiry(order_id)
     order_msg_refs.pop(order_id, None)
     
-    # 🔥 QR wala message delete karo
+    # QR wala message delete karo
     try:
         await call.message.delete()
     except Exception:
         pass
     
-    # 🔥 Wapas plans list bhejo
+    # Wapas plans list bhejo
     vs = await db.get_videos()
     invisible = "​"
     g = get_cached("greeting_text", DEFAULT_GREETING).replace("{name}", call.from_user.first_name) + "\n" + invisible
@@ -581,17 +581,45 @@ async def paid_clicked(call: CallbackQuery, state: FSMContext):
     order_id = int(call.data.split("_")[1])
     await state.update_data(screenshot_order=order_id)
     await state.set_state(ScreenshotUpload.waiting)
+    
+    # 🔥 QR wala message delete karo
+    try:
+        await call.message.delete()
+    except Exception:
+        pass
+    
     await call.message.answer(f"📸 <b>Send Screenshot Of The Payment</b>\n\nOrder <b>#{order_id}</b>", reply_markup=screenshot_cancel_kb(), parse_mode="HTML")
     await call.answer()
 
 @router.callback_query(F.data == "cancel_screenshot")
 async def cancel_screenshot_cb(call: CallbackQuery, state: FSMContext):
     await state.clear()
+    
+    # 1. Screenshot wala message delete karo
     try:
-        await call.message.edit_text("❌ Cancelled.")
+        await call.message.delete()
     except Exception:
-        await call.message.answer("❌ Cancelled.")
-    await call.answer()
+        pass
+    
+    # 2. Wapas plans list bhejo
+    vs = await db.get_videos()
+    invisible = "​"
+    g = get_cached("greeting_text", DEFAULT_GREETING).replace("{name}", call.from_user.first_name) + "\n" + invisible
+    
+    if vs:
+        await call.bot.send_message(
+            chat_id=call.from_user.id, 
+            text="❌ <b>Cancelled</b>\n\n" + g, 
+            reply_markup=videos_list_kb(vs), 
+            parse_mode="HTML"
+        )
+    else:
+        await call.bot.send_message(
+            chat_id=call.from_user.id, 
+            text="❌ <b>Cancelled</b>\n\n" + g, 
+            parse_mode="HTML"
+        )
+    await call.answer("Cancelled")
 
 @router.message(ScreenshotUpload.waiting, F.photo)
 async def receive_screenshot(message: Message, state: FSMContext):
