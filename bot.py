@@ -153,6 +153,13 @@ def open_profile_kb(uid, un=None):
     rows.append([InlineKeyboardButton(text="💬 Message User", callback_data=f"msguser_{uid}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
+async def clean_user_chat(bot, chat_id, message_id, count=30):
+    for i in range(message_id - 1, message_id - count, -1):
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=i)
+        except Exception:
+            pass
+
 # ==================== KEYBOARDS ====================
 def user_menu():
     return ReplyKeyboardMarkup(keyboard=[
@@ -259,6 +266,10 @@ def admin_manage_kb():
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     u = message.from_user
+    
+    # 🔥 PURANE MESSAGES DELETE (Pichle 30)
+    await clean_user_chat(message.bot, u.id, message.message_id, 30)
+
     await db.add_user(u.id, u.username or "", u.first_name or "")
     
     if await db.is_banned(u.id):
@@ -357,14 +368,27 @@ async def how_to_buy_text_handler(call: CallbackQuery):
 
 @router.callback_query(F.data == "back_list")
 async def back_list(call: CallbackQuery):
-    vs = await db.get_videos()
+    # 🔥 Purana plan msg delete karo
     try:
-        await call.message.edit_text("🎬 <b>Available Plans</b>\n\nSelect karo:", reply_markup=videos_list_kb(vs), parse_mode="HTML")
-    except Exception:
-        await call.message.answer("🎬 <b>Available Plans</b>\n\nSelect karo:", reply_markup=videos_list_kb(vs), parse_mode="HTML")
+        await call.message.delete()
+    except:
+        pass
+    
+    vs = await db.get_videos()
+    invisible = "​"
+    g = get_cached("greeting_text", DEFAULT_GREETING).replace("{name}", call.from_user.first_name) + "\n" + invisible
+    
+    if vs:
+        await call.bot.send_message(chat_id=call.from_user.id, text=g, reply_markup=videos_list_kb(vs), parse_mode="HTML", protect_content=True)
+    else:
+        await call.bot.send_message(chat_id=call.from_user.id, text=g, parse_mode="HTML", protect_content=True)
+    await call.answer()
 
 @router.callback_query(F.data.startswith("view_"))
 async def view_video(call: CallbackQuery):
+    # 🔥 Plan click par purane 20 msgs delete karo
+    await clean_user_chat(call.bot, call.from_user.id, call.message.message_id, 20)
+    
     try:
         vid = int(call.data.split("_")[1])
         v = await db.get_video(vid)
@@ -439,6 +463,9 @@ async def send_main_content(bot, chat_id, main_type, main_content, title):
 @router.callback_query(F.data.startswith("buy_"))
 async def buy_video(call: CallbackQuery):
     vid = int(call.data.split("_")[1])
+    
+    # 🔥 Buy Now par purane 15 msgs delete karo
+    await clean_user_chat(call.bot, call.from_user.id, call.message.message_id, 15)
     
     refs = demo_msg_refs.pop((call.from_user.id, vid), [])
     for chat_id, msg_id in refs:
@@ -705,7 +732,6 @@ async def approve(call: CallbackQuery):
             f"👉 <b>Buy Now to get your access:</b>"
         )
         
-        # 🔥 Saare plans ke buttons nikal rahe hain (view_ pe jayega taaki pehle demo dikhe)
         all_vs = await db.get_videos()
         promo_rows = []
         for pv in all_vs:
@@ -854,7 +880,6 @@ async def bulk_approve(call: CallbackQuery):
         cancel_order_expiry(oid)
         v = await db.get_video(vid)
         
-        # 1. User ko file bhejo
         async def send_file(u, v_data, o_id):
             try:
                 await call.bot.send_message(u, f"✅ <b>Order #{o_id} Approved!</b>\n\n🎬 {v_data[1]} ab aapka hai.", parse_mode="HTML", reply_markup=user_menu())
@@ -864,7 +889,6 @@ async def bulk_approve(call: CallbackQuery):
                 
         asyncio.create_task(send_file(uid, v, oid))
         
-        # 2. Sabko Promo Broadcast bhejo (Background me)
         async def send_promo_broadcast(v_data, ss_id, o_id):
             users = await db.all_users()
             unique_users = list(set(users))
