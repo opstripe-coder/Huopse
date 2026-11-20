@@ -16,6 +16,7 @@ from aiogram.types import (
     ReplyKeyboardMarkup, KeyboardButton,
     InputMediaPhoto, InputMediaVideo
 )
+from aiogram.client.session.aiohttp import AiohttpSession
 from config import (
     BOT_TOKEN, ADMIN_ID, UPI_ID, UPI_NAME, QR_IMAGE, WELCOME_IMAGE,
     WEBHOOK_URL, PORT
@@ -332,7 +333,7 @@ async def cmd_start(message: Message, state: FSMContext):
         await message.answer(format_stats_text(s), reply_markup=admin_menu_kb(), parse_mode="HTML")
         return
 
-    invisible = "​" 
+    invisible = " " # 🔥 FIX: Normal space daala hai taaki "text must be non-empty" error na aaye
     
     # 1. WELCOME MESSAGE (Sirf ye 5 min baad delete hoga)
     wc = get_cached("welcome_text", "Welcome!").replace("{name}", u.first_name) + "\n" + invisible
@@ -439,7 +440,7 @@ async def back_list(call: CallbackQuery):
         demo_msg_refs.pop(k, None)
 
     vs = await db.get_videos()
-    invisible = "​"
+    invisible = " "
     g = get_cached("greeting_text", DEFAULT_GREETING).replace("{name}", call.from_user.first_name) + "\n" + invisible
     
     if vs:
@@ -636,7 +637,7 @@ async def cancel_order_cb(call: CallbackQuery):
         pass
     
     vs = await db.get_videos()
-    invisible = "​"
+    invisible = " "
     g = get_cached("greeting_text", DEFAULT_GREETING).replace("{name}", call.from_user.first_name) + "\n" + invisible
     
     if vs:
@@ -679,7 +680,7 @@ async def cancel_screenshot_cb(call: CallbackQuery, state: FSMContext):
         pass
     
     vs = await db.get_videos()
-    invisible = "​"
+    invisible = " "
     g = get_cached("greeting_text", DEFAULT_GREETING).replace("{name}", call.from_user.first_name) + "\n" + invisible
     
     if vs:
@@ -1865,12 +1866,21 @@ async def adm_list_cb(call: CallbackQuery):
 async def main():
     await db.init_db()
     await load_cache()
-    bot = Bot(token=BOT_TOKEN)
+    
+    # 🔥 FIX: Timeout badhaya hai taaki Telegram se connect hone me error na aaye
+    session = AiohttpSession(timeout=60.0)
+    bot = Bot(token=BOT_TOKEN, session=session)
+    
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
+    
     if WEBHOOK_URL:
-        await bot.set_webhook(f"{WEBHOOK_URL}/webhook")
-        print(f"🚀 Bot started on webhook: {WEBHOOK_URL}/webhook")
+        try:
+            await bot.set_webhook(f"{WEBHOOK_URL}/webhook")
+            print(f"🚀 Bot started on webhook: {WEBHOOK_URL}/webhook")
+        except Exception as e:
+            print(f"❌ Webhook set error: {e}")
+            
         from aiohttp import web
         async def handle_webhook(request):
             try:
@@ -1882,15 +1892,22 @@ async def main():
             return web.Response(text="OK")
         async def health(request):
             return web.Response(text="OK")
+            
         app = web.Application()
         app.router.add_post("/webhook", handle_webhook)
         app.router.add_get("/", health)
         app.router.add_get("/health", health)
+        
         runner = web.AppRunner(app)
         await runner.setup()
-        site = web.TCPSite(runner, "0.0.0.0", PORT)
+        
+        # 🔥 FIX: Render ka PORT variable force use karega
+        port = int(os.getenv("PORT", 8080))
+        print(f"⏳ Binding to 0.0.0.0:{port}...")
+        
+        site = web.TCPSite(runner, "0.0.0.0", port)
         await site.start()
-        print(f"🚀 Web server running on port {PORT}")
+        print(f"🚀 Web server running on port {port}")
         await asyncio.Event().wait()
     else:
         await bot.delete_webhook(drop_pending_updates=True)
