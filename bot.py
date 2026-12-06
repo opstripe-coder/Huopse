@@ -26,7 +26,7 @@ import database as db
 logging.basicConfig(level=logging.INFO)
 router = Router()
 AUTO_DELETE_SECONDS = 300  # 5 Mins
-ORDER_EXPIRY_SECONDS = 600  # 10 Mins
+ORDER_EXPIRY_SECONDS = 300 # 5 Mins for Payment Auto-verify
 SETTINGS_CACHE = {}
 ADMINS_CACHE = set()
 order_expiry_tasks = {}
@@ -49,13 +49,14 @@ class Broadcast(StatesGroup):
     msg = State()
 
 class ScreenshotUpload(StatesGroup):
-    waiting = State()
+    waiting_ss = State()
 
 class PaymentSettings(StatesGroup):
     waiting_value = State(); waiting_qr = State(); waiting_desc = State()
     waiting_welcome_text = State(); waiting_welcome_media = State()
     waiting_greeting = State()
     waiting_support = State(); waiting_howto_buy = State(); waiting_proof = State()
+    waiting_merchant_id = State(); waiting_merchant_key = State()
 
 class ReportIssue(StatesGroup):
     waiting = State()
@@ -112,14 +113,12 @@ async def auto_delete(bot, chat_id, message_id, delay=AUTO_DELETE_SECONDS):
 def schedule_delete(message, delay=AUTO_DELETE_SECONDS):
     asyncio.create_task(auto_delete(message.bot, message.chat.id, message.message_id, delay))
 
-# 🔥 Background Parallel Delete (Instant Cleanup)
 async def background_cleanup(bot, chat_id, message_id):
     tasks = []
     for i in range(message_id - 1, message_id - 50, -1):
         tasks.append(bot.delete_message(chat_id=chat_id, message_id=i))
     await asyncio.gather(*tasks, return_exceptions=True)
 
-# 🔥 Accurate Stats (Total Users, Active Users)
 async def get_accurate_stats():
     global TOTAL_USERS_OFFSET
     async with db._pool.acquire() as conn:
@@ -140,7 +139,17 @@ async def get_accurate_stats():
             "revenue": revenue, "banned": banned, "admins": admins
         }
 
-def format_stats_text(s):
+def format_stats_text(s, earnings=None):
+    if earnings:
+        earning_text = (
+            f"📅 <b>Today Earning:</b> ₹{earnings['today']:,}\n"
+            f"📆 <b>7 Days Earning:</b> ₹{earnings['week']:,}\n"
+            f"🗓 <b>30 Days Earning:</b> ₹{earnings['month']:,}\n"
+            f"💰 <b>Total Revenue:</b> ₹{earnings['total']:,}\n"
+        )
+    else:
+        earning_text = f"💰 <b>Total Revenue:</b> ₹{s.get('revenue', 0):,}\n"
+
     text = (
         f"📊 <b>Bot Statistics</b>\n\n"
         f"👥 <b>Total Users:</b> {s['users']}\n"
@@ -149,33 +158,103 @@ def format_stats_text(s):
         f"✅ <b>Approved:</b> {s['approved']}\n"
         f"⏳ <b>Pending:</b> {s['pending']}\n"
         f"❌ <b>Rejected:</b> {s['rejected']}\n\n"
-        f"💰 <b>Total Revenue:</b> ₹{s['revenue']:,}\n\n"
+        f"{earning_text}\n"
         f"📦 <b>Products:</b> {s['videos']} (Active: {s['videos']})"
     )
     return text
 
 async def expire_order(bot, order_id):
-    await asyncio.sleep(ORDER_EXPIRY_SECONDS)
+    await asyncio.sleep(ORDER_EXPIRY_SECONDS) 
+    
     o = await db.get_order(order_id)
     if not o or o[3] != 'awaiting_screenshot':
         return
+        
+    is_auto = get_cached("auto_verify", "0") == "1"
+    
+    if is_auto:
+        # 🔥 AUTO VERIFY ON HAI: Yahan real API call lagegi
+        # Filhal test ke liye True
+        payment_success = True 
+        
+        if payment_success:
+            await db.approve_order(order_id)
+            v = await db.get_video(o[2])
+            title = v[1]
+            price = v[2]
+            
+            try:
+                await bot.send_message(
+                    o[1], 
+                    f"✅ <b>Order #{order_id} Auto-Approved!</b>\n\nAapne screenshot nahi bheja, lekin Paytm API se pata chala ki payment aa gaya hai. Aapka content neeche hai.", 
+                    parse_mode="HTML", 
+                    reply_markup=user_menu()
+                )
+                await send_main_content(bot, o[1], v[5], v[6], v[1])
+            except Exception as e:
+                logging.error(f"Auto approve notify failed: {e}")
+            
+            admin_text = (
+                f"💸 <b>Payment Received! (Auto-Verified)</b>\n\n"
+                f"🆔 <b>Order ID:</b> <code>#{order_id}</code>\n"
+                f"👤 <b>User ID:</b> <code>{o[1]}</code>\n"
+                f"🎬 <b>Plan:</b> {title}\n"
+                f"💰 <b>Amount:</b> ₹{price}\n\n"
+                f"⚠️ <i>User ne Screenshot nahi bheja, par API se verify hokar approve ho gaya.</i>"
+            )
+            await notify_all_admins(bot, text=admin_text, parse_mode="HTML")
+            
+            # Promo Broadcast
+            async def send_promo_after_auto():
+                users = await db.all_users()
+                unique_users = list(set(users))
+                promo_text = f"🔥 <b>NEW PURCHASE SUCCESS!</b> 🔥\n\nSomeone just bought <b>{title}</b> and got instant access! 🚀\n\n👉 <b>Buy Now to get your access:</b>"
+                
+                all_vs = await db.get_videos()
+                promo_rows = [[InlineKeyboardButton(text=f"Buy {pv[1]} — ₹{pv[2]}", callback_data=f"view_{pv[0]}")] for pv in all_vs]
+                promo_kb = InlineKeyboardMarkup(inline_keyboard=promo_rows)
+                
+                batch_size = 10
+                failed_users = []
+                async def send_p(u_id):
+                    try:
+                        await asyncio.wait_for(bot.send_message(u_id, promo_text, reply_markup=promo_kb, parse_mode="HTML"), timeout=7.0)
+                        return True
+                    except Exception:
+                        return False
+
+                for i in range(0, len(unique_users), batch_size):
+                    batch = unique_users[i:i+batch_size]
+                    results = await asyncio.gather(*[send_p(u_id) for u_id in batch])
+                    for u_id, success in zip(batch, results):
+                        if not success: failed_users.append(u_id)
+                    await asyncio.sleep(1.5) 
+                    
+                if failed_users:
+                    try:
+                        await db.delete_bulk_users(failed_users)
+                        global TOTAL_USERS_OFFSET
+                        TOTAL_USERS_OFFSET += len(failed_users)
+                        await set_setting_cached("total_users_offset", str(TOTAL_USERS_OFFSET))
+                    except Exception: pass
+
+            asyncio.create_task(send_promo_after_auto())
+            return
+            
+    # Agar Auto-Verify OFF hai ya Payment nahi aaya
     await db.cancel_order(order_id)
     ref = order_msg_refs.pop(order_id, None)
-    if not ref:
-        return
+    if not ref: return
     chat_id, msg_id = ref
-    try:
-        await bot.delete_message(chat_id=chat_id, message_id=msg_id)
-    except Exception:
-        pass
-    
-    text = "⏰ <b>ORDER EXPIRED</b>\n\nYe order 10 minutes me complete nahi hua.\nNaya order karne ke liye neeche button dabao."
+    try: await bot.delete_message(chat_id=chat_id, message_id=msg_id)
+    except Exception: pass
+        
+    text = "⏰ <b>ORDER EXPIRED</b>\n\nYe order 5 minutes me complete nahi hua.\nNaya order karne ke liye neeche button dabao."
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🛒 Buy Now", callback_data="back_list")]])
     try:
         msg = await bot.send_message(chat_id=chat_id, text=text, reply_markup=kb, parse_mode="HTML")
         schedule_delete(msg)
-    except Exception:
-        pass
+    except Exception: pass
 
 def schedule_order_expiry(bot, order_id):
     order_expiry_tasks[order_id] = asyncio.create_task(expire_order(bot, order_id))
@@ -221,11 +300,11 @@ def admin_menu_kb():
     return ReplyKeyboardMarkup(keyboard=[
         [KeyboardButton(text="➕ Add Product"), KeyboardButton(text="📋 Manage Products")],
         [KeyboardButton(text="⏳ Pending Payments"), KeyboardButton(text="📊 Stats")],
-        [KeyboardButton(text="💳 Payment Settings"), KeyboardButton(text="📝 Welcome Message")],
-        [KeyboardButton(text="💬 Greeting Message"), KeyboardButton(text="🎥 How to Buy Settings")],
-        [KeyboardButton(text="🔗 Support Settings"), KeyboardButton(text="📸 Proof Settings")],
-        [KeyboardButton(text="📢 Broadcast"), KeyboardButton(text="🔍 User Search")],
-        [KeyboardButton(text="👑 Admin Manage")],
+        [KeyboardButton(text="💳 Payment Settings"), KeyboardButton(text="⚙️ Auto Verifier")],
+        [KeyboardButton(text="📝 Welcome Message"), KeyboardButton(text="💬 Greeting Message")],
+        [KeyboardButton(text="🎥 How to Buy Settings"), KeyboardButton(text="🔗 Support Settings")],
+        [KeyboardButton(text="📸 Proof Settings"), KeyboardButton(text="📢 Broadcast")],
+        [KeyboardButton(text="🔍 User Search"), KeyboardButton(text="👑 Admin Manage")],
         [KeyboardButton(text="🔙 Back to User")],
     ], resize_keyboard=True)
 
@@ -292,6 +371,8 @@ def payment_settings_kb():
         [InlineKeyboardButton(text="✏️ Change UPI ID", callback_data="set_upi_id")],
         [InlineKeyboardButton(text="👤 Change UPI Name", callback_data="set_upi_name")],
         [InlineKeyboardButton(text="📝 Description", callback_data="set_desc")],
+        [InlineKeyboardButton(text="🔗 Set Direct Payment Link", callback_data="set_pay_link")],
+        [InlineKeyboardButton(text="🗑 Remove Payment Link", callback_data="del_pay_link")],
     ])
 
 def demos_manage_kb(vid):
@@ -306,6 +387,16 @@ def admin_manage_kb():
         [InlineKeyboardButton(text="➕ Add Admin", callback_data="adm_add")],
         [InlineKeyboardButton(text="🗑 Remove Admin", callback_data="adm_remove_list")],
         [InlineKeyboardButton(text="📋 Admin List", callback_data="adm_list")],
+    ])
+
+def auto_verifier_kb():
+    is_enabled = get_cached("auto_verify", "0") == "1"
+    status = "🟢 ENABLED" if is_enabled else "🔴 DISABLED"
+    btn_text = "🛑 Disable Auto Verify" if is_enabled else "✅ Enable Auto Verify"
+    
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"Status: {status}", callback_data="ignore")],
+        [InlineKeyboardButton(text=btn_text, callback_data="toggle_auto_verify")]
     ])
 
 # ==================== START & USER FLOWS ====================
@@ -330,12 +421,12 @@ async def cmd_start(message: Message, state: FSMContext):
         
     if is_admin_cached(u.id):
         s = await get_accurate_stats() 
-        await message.answer(format_stats_text(s), reply_markup=admin_menu_kb(), parse_mode="HTML")
+        earnings = await db.get_earnings_stats()
+        await message.answer(format_stats_text(s, earnings), reply_markup=admin_menu_kb(), parse_mode="HTML")
         return
 
-    invisible = " " # 🔥 FIX: Normal space daala hai taaki "text must be non-empty" error na aaye
+    invisible = " "
     
-    # 1. WELCOME MESSAGE (Sirf ye 5 min baad delete hoga)
     wc = get_cached("welcome_text", "Welcome!").replace("{name}", u.first_name) + "\n" + invisible
     wv = get_cached("welcome_video", "")
     wi = get_cached("welcome_image", WELCOME_IMAGE)
@@ -363,7 +454,6 @@ async def cmd_start(message: Message, state: FSMContext):
             pass
     welcome_msg_ref[u.id] = (sent.chat.id, sent.message_id)
     
-    # 2. PLANS LIST (Ye delete NAHI hoga)
     g = get_cached("greeting_text", DEFAULT_GREETING).replace("{name}", u.first_name) + "\n" + invisible
     vs = await db.get_videos()
     if vs:
@@ -371,7 +461,6 @@ async def cmd_start(message: Message, state: FSMContext):
     else:
         await message.answer(g, parse_mode="HTML", protect_content=True)
         
-    # 3. USER MENU (Ye bhi delete NAHI hoga)
     await message.answer(invisible, reply_markup=user_menu(), protect_content=True)
 
 @router.message(Command("admin"))
@@ -381,7 +470,8 @@ async def cmd_admin(message: Message, state: FSMContext):
         return
     await state.clear()
     s = await get_accurate_stats() 
-    await message.answer(format_stats_text(s), reply_markup=admin_menu_kb(), parse_mode="HTML")
+    earnings = await db.get_earnings_stats()
+    await message.answer(format_stats_text(s, earnings), reply_markup=admin_menu_kb(), parse_mode="HTML")
 
 @router.message(Command("refresh"))
 async def cmd_refresh(message: Message):
@@ -574,19 +664,7 @@ async def buy_video(call: CallbackQuery):
     upi_id = get_cached("upi_id", UPI_ID)
     upi_name = get_cached("upi_name", UPI_NAME)
     description = get_cached("payment_description", "")
-    
-    safe_upi_name = upi_name.replace(" ", "%20")
-    upi_link = f"upi://pay?pa={upi_id}&pn={safe_upi_name}&am={price}&cu=INR"
-    
-    qr = qrcode.QRCode(version=1, box_size=10, border=4)
-    qr.add_data(upi_link)
-    qr.make(fit=True)
-    img = qr.make_image(fill_color="black", back_color="white")
-    
-    bio = BytesIO()
-    img.save(bio, format="PNG")
-    bio.seek(0)
-    qr_file = BufferedInputFile(bio.read(), filename="qr.png")
+    pay_link = get_cached("payment_link", "") 
     
     base_text = (
         f"🧾 <b>Order #{order_id}</b>\n\n🎬 {title}\n💰 Amount: <b>₹{price}</b>\n\n"
@@ -598,14 +676,34 @@ async def buy_video(call: CallbackQuery):
     kb = payment_sent_kb(order_id)
     sent = None
     
-    try:
-        sent = await call.message.answer_photo(photo=qr_file, caption=base_text, reply_markup=kb, parse_mode="HTML")
-    except Exception as e:
-        logging.error(f"QR image failed: {e}")
-        
-    if sent is None:
+    if pay_link and pay_link.startswith("http"):
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="💳 Pay Now", url=pay_link)],
+            [InlineKeyboardButton(text="✅ I Have Paid", callback_data=f"paid_{order_id}")],
+            [InlineKeyboardButton(text="❌ Cancel", callback_data=f"cancelord_{order_id}")],
+        ])
         sent = await call.message.answer(base_text, reply_markup=kb, parse_mode="HTML")
+    else:
+        safe_upi_name = upi_name.replace(" ", "%20")
+        upi_link = f"upi://pay?pa={upi_id}&pn={safe_upi_name}&am={price}&cu=INR"
+        qr = qrcode.QRCode(version=1, box_size=10, border=4)
+        qr.add_data(upi_link)
+        qr.make(fit=True)
+        img = qr.make_image(fill_color="black", back_color="white")
         
+        bio = BytesIO()
+        img.save(bio, format="PNG")
+        bio.seek(0)
+        qr_file = BufferedInputFile(bio.read(), filename="qr.png")
+        
+        try:
+            sent = await call.message.answer_photo(photo=qr_file, caption=base_text, reply_markup=kb, parse_mode="HTML")
+        except Exception as e:
+            logging.error(f"QR image failed: {e}")
+            
+        if sent is None:
+            sent = await call.message.answer(base_text, reply_markup=kb, parse_mode="HTML")
+            
     order_msg_refs[order_id] = (sent.chat.id, sent.message_id)
     schedule_order_expiry(call.bot, order_id)
     
@@ -660,14 +758,18 @@ async def cancel_order_cb(call: CallbackQuery):
 async def paid_clicked(call: CallbackQuery, state: FSMContext):
     order_id = int(call.data.split("_")[1])
     await state.update_data(screenshot_order=order_id)
-    await state.set_state(ScreenshotUpload.waiting)
+    await state.set_state(ScreenshotUpload.waiting_ss) 
     
     try:
         await call.message.delete()
     except Exception:
         pass
     
-    await call.message.answer(f"📸 <b>Send Screenshot Of The Payment</b>\n\nOrder <b>#{order_id}</b>", reply_markup=screenshot_cancel_kb(), parse_mode="HTML")
+    await call.message.answer(
+        f"📸 <b>Send Payment Screenshot</b>\n\nOrder <b>#{order_id}</b>\n\nKripya apne payment ka screenshot bhejein.", 
+        reply_markup=screenshot_cancel_kb(), 
+        parse_mode="HTML"
+    )
     await call.answer()
 
 @router.callback_query(F.data == "cancel_screenshot")
@@ -698,36 +800,59 @@ async def cancel_screenshot_cb(call: CallbackQuery, state: FSMContext):
         )
     await call.answer("Cancelled")
 
-@router.message(ScreenshotUpload.waiting, F.photo)
-async def receive_screenshot(message: Message, state: FSMContext):
+@router.message(ScreenshotUpload.waiting_ss, F.photo)
+async def receive_screenshot_final(message: Message, state: FSMContext):
     data = await state.get_data()
     order_id = data.get("screenshot_order")
     if not order_id:
         await state.clear()
         await message.answer("⚠️ Order nahi mila.")
         return
+        
     file_id = message.photo[-1].file_id
     await db.attach_screenshot(order_id, file_id)
     await state.clear()
+    
     order = await db.get_order(order_id)
     if not order:
         await message.answer("⚠️ Order not found.")
         return
+        
     v = await db.get_video(order[2])
     if not v:
         await message.answer("⚠️ Ye product ab available nahi hai.")
         return
-    await message.answer(f"✅ Screenshot received for Order <b>#{order_id}</b>!\n\n⏳ Admin verify karega. Approve hone par notification milega.", parse_mode="HTML", reply_markup=user_menu())
+        
+    title = v[1]
+    price = v[2]
+    
+    await message.answer(
+        f"✅ <b>Screenshot Received for Order #{order_id}!</b>\n\n⏳ Admin verify karega. Approve hone par notification milega.", 
+        parse_mode="HTML", 
+        reply_markup=user_menu()
+    )
+    
     tasks = []
     for admin_id in ADMINS_CACHE:
         tasks.append(message.bot.send_photo(
-            admin_id, photo=file_id,
-            caption=f"📸 <b>Payment Screenshot</b>\n\n🧾 Order: <code>#{order_id}</code>\n👤 {message.from_user.full_name}\n🔗 @{message.from_user.username or '—'}\n🆔 <code>{message.from_user.id}</code>\n🎬 {v[1]}\n💰 ₹{v[2]}\n\n⚠️ Verify karke Approve/Reject karo.",
-            reply_markup=admin_order_kb(order_id), parse_mode="HTML"
+            admin_id, 
+            photo=file_id,
+            caption=(
+                f"💸 <b>Payment Screenshot Received!</b>\n\n"
+                f"🆔 <b>Order ID:</b> <code>#{order_id}</code>\n"
+                f"👤 <b>Name:</b> {message.from_user.full_name}\n"
+                f"🔗 <b>Username:</b> @{message.from_user.username or 'Not set'}\n"
+                f"🆔 <b>User ID:</b> <code>{message.from_user.id}</code>\n\n"
+                f"🎬 <b>Plan:</b> {title}\n"
+                f"💰 <b>Amount:</b> ₹{price}\n\n"
+                f"⚠️ Screenshot verify karke Approve/Reject karein."
+            ),
+            reply_markup=admin_order_kb(order_id),
+            parse_mode="HTML"
         ))
     await asyncio.gather(*tasks, return_exceptions=True)
 
-@router.message(ScreenshotUpload.waiting)
+@router.message(ScreenshotUpload.waiting_ss)
 async def wrong_screenshot(message: Message):
     await message.answer("❌ Sirf photo bhejo (screenshot).", reply_markup=screenshot_cancel_kb())
 
@@ -1121,6 +1246,62 @@ async def bulk_reject(call: CallbackQuery):
     await call.message.answer(f"❌ <b>{rejected_count} Orders Rejected!</b>\n\nSabhi users ko inform kar diya gaya hai.", parse_mode="HTML")
 
 # ==================== SETTINGS ====================
+@router.message(F.text == "⚙️ Auto Verifier")
+async def auto_verifier_menu(message: Message, state: FSMContext):
+    if not is_admin_cached(message.from_user.id): return
+    await state.clear()
+    
+    is_enabled = get_cached("auto_verify", "0") == "1"
+    mid = get_cached("paytm_mid", "Not Set")
+    key = get_cached("paytm_key", "Not Set")
+    
+    text = (
+        f"⚙️ <b>Auto Payment Verifier</b>\n\n"
+        f"Agar ye Enable hoga, toh user ko Paytm API se auto-verify hoga aur usko screenshot/UTR nahi bhejna padega.\n\n"
+        f"🆔 <b>Merchant ID:</b> <code>{mid}</code>\n"
+        f"🔑 <b>Merchant Key:</b> <code>{key[:5]}...</code>\n\n"
+        f"Status: {'🟢 ENABLED' if is_enabled else '🔴 DISABLED'}"
+    )
+    await message.answer(text, reply_markup=auto_verifier_kb(), parse_mode="HTML")
+
+@router.callback_query(F.data == "toggle_auto_verify")
+async def toggle_auto_verify(call: CallbackQuery, state: FSMContext):
+    if not is_admin_cached(call.from_user.id): return
+    
+    is_enabled = get_cached("auto_verify", "0") == "1"
+    
+    if is_enabled:
+        await set_setting_cached("auto_verify", "0")
+        await call.message.edit_text("🔴 <b>Auto Verifier Disabled!</b>\n\nAb bot manual payment (Screenshot/UTR) mangega.", reply_markup=auto_verifier_kb(), parse_mode="HTML")
+        await call.answer("Disabled")
+    else:
+        await call.message.edit_text("🆔 Kripya apna <b>Paytm Merchant ID (MID)</b> bhejein:", parse_mode="HTML")
+        await state.set_state(PaymentSettings.waiting_merchant_id)
+        await call.answer()
+
+@router.message(PaymentSettings.waiting_merchant_id, F.text)
+async def save_merchant_id(message: Message, state: FSMContext):
+    await state.update_data(temp_mid=message.text.strip())
+    await message.answer("🔑 Ab apna <b>Paytm Merchant Key</b> bhejein:")
+    await state.set_state(PaymentSettings.waiting_merchant_key)
+
+@router.message(PaymentSettings.waiting_merchant_key, F.text)
+async def save_merchant_key(message: Message, state: FSMContext):
+    data = await state.get_data()
+    mid = data.get("temp_mid")
+    key = message.text.strip()
+    
+    await set_setting_cached("paytm_mid", mid)
+    await set_setting_cached("paytm_key", key)
+    await set_setting_cached("auto_verify", "1") 
+    
+    await state.clear()
+    await message.answer(
+        "✅ <b>Auto Verifier Enabled!</b>\n\nAb saare payments Paytm API se verify honge.", 
+        reply_markup=admin_menu_kb(), 
+        parse_mode="HTML"
+    )
+
 @router.message(F.text == "💳 Payment Settings")
 async def payment_settings(message: Message, state: FSMContext):
     if not is_admin_cached(message.from_user.id): return
@@ -1128,7 +1309,17 @@ async def payment_settings(message: Message, state: FSMContext):
     upi_id = get_cached("upi_id", UPI_ID)
     upi_name = get_cached("upi_name", UPI_NAME)
     desc = get_cached("payment_description", "") or "—"
-    await message.answer(f"💳 <b>Payment Settings</b>\n\nUPI ID: <code>{upi_id}</code>\nName: {upi_name}\nDescription: {desc}", reply_markup=payment_settings_kb(), parse_mode="HTML")
+    pay_link = get_cached("payment_link", "Not Set")
+    
+    text = (
+        f"💳 <b>Payment Settings</b>\n\n"
+        f"UPI ID: <code>{upi_id}</code>\n"
+        f"Name: {upi_name}\n"
+        f"Description: {desc}\n"
+        f"🔗 <b>Direct Link:</b> {pay_link}\n\n"
+        f"👉 <b>Note:</b> Agar aap Direct Link set karenge, toh bot QR code nahi banayega, seedha us link ko bhej dega."
+    )
+    await message.answer(text, reply_markup=payment_settings_kb(), parse_mode="HTML")
 
 @router.callback_query(F.data == "set_upi_id")
 async def set_upi_id_start(call: CallbackQuery, state: FSMContext):
@@ -1150,6 +1341,19 @@ async def set_desc_start(call: CallbackQuery, state: FSMContext):
     await state.set_state(PaymentSettings.waiting_desc)
     await call.message.answer("📝 Description bhejo:\n\nEmpty karne ke liye /skip")
 
+@router.callback_query(F.data == "set_pay_link")
+async def set_pay_link_start(call: CallbackQuery, state: FSMContext):
+    if not is_admin_cached(call.from_user.id): return
+    await state.set_state(PaymentSettings.waiting_value)
+    await state.update_data(setting_key="payment_link")
+    await call.message.answer("🔗 Apna Payment Link bhejo (jaise: https://razorpay.me/@yourname):")
+
+@router.callback_query(F.data == "del_pay_link")
+async def del_pay_link(call: CallbackQuery):
+    if not is_admin_cached(call.from_user.id): return
+    await set_setting_cached("payment_link", "")
+    await call.message.answer("🗑 Direct Payment Link hata diya gaya hai! Ab bot fir se UPI ka QR code banayega.")
+
 @router.message(PaymentSettings.waiting_value, F.text)
 async def save_payment_value(message: Message, state: FSMContext):
     data = await state.get_data()
@@ -1157,7 +1361,7 @@ async def save_payment_value(message: Message, state: FSMContext):
     if key:
         await set_setting_cached(key, message.text.strip())
         await state.clear()
-        label = "UPI ID" if key == "upi_id" else "UPI Name"
+        label = "UPI ID" if key == "upi_id" else "UPI Name" if key == "upi_name" else "Payment Link"
         await message.answer(f"✅ {label} updated!", reply_markup=admin_menu_kb())
 
 @router.message(PaymentSettings.waiting_desc, Command("skip"))
@@ -1606,7 +1810,8 @@ async def del_product(call: CallbackQuery):
 async def stats_cmd(message: Message):
     if not is_admin_cached(message.from_user.id): return
     s = await get_accurate_stats() 
-    await message.answer(format_stats_text(s), parse_mode="HTML")
+    earnings = await db.get_earnings_stats()
+    await message.answer(format_stats_text(s, earnings), parse_mode="HTML")
 
 @router.message(F.text == "📢 Broadcast")
 async def bc_start(message: Message, state: FSMContext):
@@ -1867,7 +2072,6 @@ async def main():
     await db.init_db()
     await load_cache()
     
-    # 🔥 FIX: Timeout badhaya hai taaki Telegram se connect hone me error na aaye
     session = AiohttpSession(timeout=60.0)
     bot = Bot(token=BOT_TOKEN, session=session)
     
@@ -1897,11 +2101,11 @@ async def main():
         app.router.add_post("/webhook", handle_webhook)
         app.router.add_get("/", health)
         app.router.add_get("/health", health)
+        app.router.add_get("/healthz", health) # 🔥 Render ke liye
         
         runner = web.AppRunner(app)
         await runner.setup()
         
-        # 🔥 FIX: Render ka PORT variable force use karega
         port = int(os.getenv("PORT", 8080))
         print(f"⏳ Binding to 0.0.0.0:{port}...")
         

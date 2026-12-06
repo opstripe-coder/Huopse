@@ -1,290 +1,267 @@
 import asyncpg
-import json
+import logging
 from config import DATABASE_URL
 
 _pool = None
 
 async def init_db():
     global _pool
-    if _pool is None:
+    logging.info("⏳ Connecting to Database...")
+    try:
+        # 🔥 Supabase Session Pooler ke liye ssl aur statement_cache_size zaroori hai
         _pool = await asyncpg.create_pool(
-            dsn=DATABASE_URL,
+            DATABASE_URL,
             min_size=1,
             max_size=10,
-            command_timeout=60,
+            ssl="require",
+            statement_cache_size=0 
         )
-
-    async with _pool.acquire() as conn:
-        # 1. Tables create karo
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS videos (
-                id SERIAL PRIMARY KEY,
-                title TEXT NOT NULL,
-                price INTEGER NOT NULL,
-                main_content TEXT NOT NULL
-            )
-        """)
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id BIGINT PRIMARY KEY,
-                username TEXT,
-                first_name TEXT
-            )
-        """)
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS orders (
-                id SERIAL PRIMARY KEY,
-                user_id BIGINT NOT NULL,
-                video_id INTEGER NOT NULL,
-                status TEXT DEFAULT 'awaiting_screenshot',
-                screenshot_file_id TEXT
-            )
-        """)
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS settings (
-                key TEXT PRIMARY KEY,
-                value TEXT
-            )
-        """)
-
-        # 2. Naye columns add karo
-        await conn.execute("ALTER TABLE videos ADD COLUMN IF NOT EXISTS duration TEXT DEFAULT '';")
-        await conn.execute("ALTER TABLE videos ADD COLUMN IF NOT EXISTS description TEXT DEFAULT '';")
-        await conn.execute("ALTER TABLE videos ADD COLUMN IF NOT EXISTS main_type TEXT DEFAULT 'video';")
-        await conn.execute("ALTER TABLE videos ADD COLUMN IF NOT EXISTS demos TEXT DEFAULT '[]';")
-
-        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_banned INTEGER DEFAULT 0;")
-        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS report_count INTEGER DEFAULT 0;")
-        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS joined_at TIMESTAMP DEFAULT NOW();")
-
-        await conn.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS price INTEGER DEFAULT 0;")
-        await conn.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT NOW();")
-
-        # 3. Admins table
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS admins (
-                user_id BIGINT PRIMARY KEY,
-                added_at TIMESTAMP DEFAULT NOW()
-            )
-        """)
-
-        # 4. Indexes
-        await conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id)")
-        await conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status)")
-        await conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_video ON orders(video_id)")
-        await conn.execute("CREATE INDEX IF NOT EXISTS idx_users_username ON users(username)")
-
-
-def get_pool():
-    return _pool
-
-# ==================== SETTINGS ====================
-async def get_setting(key, default=None):
-    async with _pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT value FROM settings WHERE key = $1", key)
-        return row["value"] if row else default
-
-async def set_setting(key, value):
-    async with _pool.acquire() as conn:
-        await conn.execute(
-            "INSERT INTO settings (key, value) VALUES ($1, $2) "
-            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-            key, value
-        )
-
-async def get_all_settings():
-    async with _pool.acquire() as conn:
-        rows = await conn.fetch("SELECT key, value FROM settings")
-        return {r["key"]: r["value"] for r in rows}
-
-# ==================== ADMINS ====================
-async def add_admin(user_id):
-    async with _pool.acquire() as conn:
-        await conn.execute("INSERT INTO admins (user_id) VALUES ($1) ON CONFLICT DO NOTHING", user_id)
-
-async def remove_admin(user_id):
-    async with _pool.acquire() as conn:
-        await conn.execute("DELETE FROM admins WHERE user_id = $1", user_id)
-
-async def get_all_admins():
-    async with _pool.acquire() as conn:
-        rows = await conn.fetch("SELECT user_id FROM admins")
-        return [r["user_id"] for r in rows]
-
-async def is_admin(user_id):
-    async with _pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT 1 FROM admins WHERE user_id = $1", user_id)
-        return row is not None
+        logging.info("✅ Database Connected Successfully!")
+        
+        # Tables create karo agar nahi hain toh
+        async with _pool.acquire() as conn:
+            # Users Table
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    id BIGINT PRIMARY KEY,
+                    username TEXT,
+                    first_name TEXT,
+                    is_banned INTEGER DEFAULT 0,
+                    report_count INTEGER DEFAULT 0,
+                    joined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
+            
+            # Videos Table
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS videos (
+                    id SERIAL PRIMARY KEY,
+                    title TEXT,
+                    price INTEGER,
+                    duration TEXT,
+                    description TEXT,
+                    main_type TEXT,
+                    main_content TEXT,
+                    demos TEXT
+                );
+            """)
+            
+            # Orders Table (created_at column ke saath)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS orders (
+                    id SERIAL PRIMARY KEY,
+                    user_id BIGINT,
+                    video_id INTEGER,
+                    price INTEGER,
+                    status TEXT,
+                    screenshot_file_id TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
+            
+            # Settings Table
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT
+                );
+            """)
+            
+            # Admins Table
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS admins (
+                    user_id BIGINT PRIMARY KEY
+                );
+            """)
+            
+    except Exception as e:
+        logging.error(f"❌ Database Connection Failed: {e}")
+        raise e
 
 # ==================== USERS ====================
-async def add_user(user_id, username, first_name):
+async def add_user(uid, username, first_name):
     async with _pool.acquire() as conn:
-        await conn.execute(
-            "INSERT INTO users (user_id, username, first_name) VALUES ($1, $2, $3) "
-            "ON CONFLICT (user_id) DO UPDATE SET username = EXCLUDED.username, first_name = EXCLUDED.first_name",
-            user_id, username, first_name
-        )
+        await conn.execute("""
+            INSERT INTO users (id, username, first_name) VALUES ($1, $2, $3)
+            ON CONFLICT (id) DO UPDATE SET username = $2, first_name = $3
+        """, uid, username, first_name)
 
-async def get_user(user_id):
+async def get_user(uid):
     async with _pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "SELECT user_id, username, first_name, is_banned, report_count, joined_at "
-            "FROM users WHERE user_id = $1", user_id
-        )
-        if not row: return None
-        return (row["user_id"], row["username"], row["first_name"], row["is_banned"], row["report_count"], row["joined_at"])
+        row = await conn.fetchrow("SELECT * FROM users WHERE id = $1", uid)
+        return tuple(row.values()) if row else None
+
+async def is_banned(uid):
+    async with _pool.acquire() as conn:
+        res = await conn.fetchval("SELECT is_banned FROM users WHERE id = $1", uid)
+        return res == 1 if res is not None else False
+
+async def ban_user(uid):
+    async with _pool.acquire() as conn:
+        await conn.execute("UPDATE users SET is_banned = 1 WHERE id = $1", uid)
+
+async def unban_user(uid):
+    async with _pool.acquire() as conn:
+        await conn.execute("UPDATE users SET is_banned = 0, report_count = 0 WHERE id = $1", uid)
+
+async def increment_report_count(uid):
+    async with _pool.acquire() as conn:
+        await conn.execute("UPDATE users SET report_count = report_count + 1 WHERE id = $1", uid)
+        return await conn.fetchval("SELECT report_count FROM users WHERE id = $1", uid)
 
 async def find_user_by_username(username):
-    username = username.lstrip("@").lower()
     async with _pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT user_id, username, first_name, is_banned, report_count, joined_at "
-            "FROM users WHERE LOWER(username) = $1", username
-        )
-        return [(r["user_id"], r["username"], r["first_name"], r["is_banned"], r["report_count"], r["joined_at"]) for r in rows]
-
-async def is_banned(user_id):
-    async with _pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT is_banned FROM users WHERE user_id = $1", user_id)
-        return row and row["is_banned"] == 1
-
-async def ban_user(user_id):
-    async with _pool.acquire() as conn:
-        await conn.execute("UPDATE users SET is_banned = 1 WHERE user_id = $1", user_id)
-
-async def unban_user(user_id):
-    async with _pool.acquire() as conn:
-        await conn.execute("UPDATE users SET is_banned = 0, report_count = 0 WHERE user_id = $1", user_id)
-
-async def increment_report_count(user_id):
-    async with _pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "UPDATE users SET report_count = report_count + 1 WHERE user_id = $1 RETURNING report_count", user_id
-        )
-        return row["report_count"] if row else 0
-
-async def banned_users_list():
-    async with _pool.acquire() as conn:
-        rows = await conn.fetch("SELECT user_id, username, first_name FROM users WHERE is_banned = 1")
-        return [(r["user_id"], r["username"], r["first_name"]) for r in rows]
-
-async def delete_bulk_users(user_ids):
-    if not user_ids: return
-    async with _pool.acquire() as conn:
-        await conn.execute("DELETE FROM users WHERE user_id = ANY($1::bigint[])", user_ids)
-
-# ==================== VIDEOS ====================
-async def add_video(title, price, main_content, duration="", description="", main_type="video", demos=None):
-    demos_json = json.dumps(demos or [])
-    async with _pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "INSERT INTO videos (title, price, duration, description, main_type, main_content, demos) "
-            "VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
-            title, price, duration, description, main_type, main_content, demos_json
-        )
-        return row["id"]
-
-async def get_videos():
-    async with _pool.acquire() as conn:
-        rows = await conn.fetch("SELECT id, title, price, duration, description FROM videos ORDER BY id")
-        return [(r["id"], r["title"], r["price"], r["duration"], r["description"]) for r in rows]
-
-async def get_video(video_id):
-    async with _pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "SELECT id, title, price, duration, description, main_type, main_content, demos "
-            "FROM videos WHERE id = $1", video_id
-        )
-        if not row: return None
-        return (row["id"], row["title"], row["price"], row["duration"], row["description"], row["main_type"], row["main_content"], row["demos"])
-
-async def update_video_field(video_id, field, value):
-    allowed = {"title", "price", "duration", "description", "main_type", "main_content", "demos"}
-    if field not in allowed: return
-    async with _pool.acquire() as conn:
-        await conn.execute(f"UPDATE videos SET {field} = $1 WHERE id = $2", value, video_id)
-
-async def delete_video(video_id):
-    async with _pool.acquire() as conn:
-        await conn.execute("DELETE FROM videos WHERE id = $1", video_id)
-
-# ==================== ORDERS ====================
-async def create_order(user_id, video_id, price=0):
-    async with _pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "INSERT INTO orders (user_id, video_id, price) VALUES ($1, $2, $3) RETURNING id",
-            user_id, video_id, price
-        )
-        return row["id"]
-
-async def attach_screenshot(order_id, file_id):
-    async with _pool.acquire() as conn:
-        await conn.execute(
-            "UPDATE orders SET screenshot_file_id = $1, status = 'pending_verification' WHERE id = $2",
-            file_id, order_id
-        )
-
-async def get_order(order_id):
-    async with _pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "SELECT id, user_id, video_id, status, screenshot_file_id FROM orders WHERE id = $1", order_id
-        )
-        if not row: return None
-        return (row["id"], row["user_id"], row["video_id"], row["status"], row["screenshot_file_id"])
-
-async def approve_order(order_id):
-    async with _pool.acquire() as conn:
-        await conn.execute("UPDATE orders SET status = 'approved' WHERE id = $1", order_id)
-
-async def reject_order(order_id):
-    async with _pool.acquire() as conn:
-        await conn.execute("UPDATE orders SET status = 'rejected' WHERE id = $1", order_id)
-
-async def cancel_order(order_id):
-    async with _pool.acquire() as conn:
-        await conn.execute("UPDATE orders SET status = 'cancelled' WHERE id = $1", order_id)
-
-async def user_owns_video(user_id, video_id):
-    async with _pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "SELECT 1 FROM orders WHERE user_id = $1 AND video_id = $2 AND status = 'approved'",
-            user_id, video_id
-        )
-        return row is not None
-
-async def pending_orders():
-    async with _pool.acquire() as conn:
-        rows = await conn.fetch("SELECT id, user_id, video_id FROM orders WHERE status = 'pending_verification'")
-        return [(r["id"], r["user_id"], r["video_id"]) for r in rows]
-
-async def user_orders(user_id):
-    async with _pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT id, video_id, price, status, created_at FROM orders WHERE user_id = $1 ORDER BY id DESC", user_id
-        )
-        return [(r["id"], r["video_id"], r["price"], r["status"], r["created_at"]) for r in rows]
-
-async def user_stats(user_id):
-    async with _pool.acquire() as conn:
-        total = await conn.fetchval("SELECT COUNT(*) FROM orders WHERE user_id = $1", user_id)
-        approved = await conn.fetchval("SELECT COUNT(*) FROM orders WHERE user_id = $1 AND status='approved'", user_id)
-        pending = await conn.fetchval("SELECT COUNT(*) FROM orders WHERE user_id = $1 AND status IN ('pending_verification', 'awaiting_screenshot')", user_id)
-        cancelled = await conn.fetchval("SELECT COUNT(*) FROM orders WHERE user_id = $1 AND status IN ('cancelled', 'rejected')", user_id)
-        spent = await conn.fetchval("SELECT COALESCE(SUM(price),0) FROM orders WHERE user_id = $1 AND status='approved'", user_id)
-        return {"total": total, "approved": approved, "pending": pending, "cancelled": cancelled, "spent": spent}
+        rows = await conn.fetch("SELECT * FROM users WHERE username ILIKE $1", f"%{username.replace('@', '')}%")
+        return [tuple(r.values()) for r in rows]
 
 async def all_users():
     async with _pool.acquire() as conn:
-        rows = await conn.fetch("SELECT DISTINCT user_id FROM users WHERE is_banned = 0")
-        return [r["user_id"] for r in rows]
+        rows = await conn.fetch("SELECT id FROM users")
+        return [r['id'] for r in rows]
 
-async def stats():
+async def delete_bulk_users(uids):
+    if not uids: return
     async with _pool.acquire() as conn:
-        u = await conn.fetchval("SELECT COUNT(*) FROM users")
-        v = await conn.fetchval("SELECT COUNT(*) FROM videos")
-        p = await conn.fetchval("SELECT COUNT(*) FROM orders WHERE status IN ('pending_verification', 'awaiting_screenshot')")
-        a = await conn.fetchval("SELECT COUNT(*) FROM orders WHERE status='approved'")
-        r = await conn.fetchval("SELECT COALESCE(SUM(price),0) FROM orders WHERE status='approved'")
-        b = await conn.fetchval("SELECT COUNT(*) FROM users WHERE is_banned=1")
-        ad = await conn.fetchval("SELECT COUNT(*) FROM admins")
-        return {"users": u, "videos": v, "pending": p, "approved": a, "revenue": r, "banned": b, "admins": ad}
+        await conn.execute("DELETE FROM users WHERE id = ANY($1::bigint[])", uids)
+
+async def user_stats(uid):
+    async with _pool.acquire() as conn:
+        spent = await conn.fetchval("SELECT COALESCE(SUM(price), 0) FROM orders WHERE user_id = $1 AND status = 'approved'", uid)
+        total = await conn.fetchval("SELECT COUNT(*) FROM orders WHERE user_id = $1", uid)
+        approved = await conn.fetchval("SELECT COUNT(*) FROM orders WHERE user_id = $1 AND status = 'approved'", uid)
+        pending = await conn.fetchval("SELECT COUNT(*) FROM orders WHERE user_id = $1 AND status = 'pending_verification'", uid)
+        cancelled = await conn.fetchval("SELECT COUNT(*) FROM orders WHERE user_id = $1 AND status IN ('cancelled', 'rejected')", uid)
+        return {"spent": spent, "total": total, "approved": approved, "pending": pending, "cancelled": cancelled}
+
+# ==================== VIDEOS (PRODUCTS) ====================
+async def add_video(title, price, main_content, duration="", description="", main_type="video", demos=None):
+    import json
+    demos_str = json.dumps(demos) if demos else "[]"
+    async with _pool.acquire() as conn:
+        vid = await conn.fetchval("""
+            INSERT INTO videos (title, price, duration, description, main_type, main_content, demos) 
+            VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id
+        """, title, price, duration, description, main_type, main_content, demos_str)
+        return vid
+
+async def get_videos():
+    async with _pool.acquire() as conn:
+        rows = await conn.fetch("SELECT id, title, price, duration, description FROM videos ORDER BY id ASC")
+        return [tuple(r.values()) for r in rows]
+
+async def get_video(vid):
+    async with _pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT * FROM videos WHERE id = $1", vid)
+        return tuple(row.values()) if row else None
+
+async def delete_video(vid):
+    async with _pool.acquire() as conn:
+        await conn.execute("DELETE FROM videos WHERE id = $1", vid)
+
+async def update_video_field(vid, field, value):
+    allowed_fields = ["title", "price", "duration", "description", "main_type", "main_content", "demos"]
+    if field not in allowed_fields:
+        return
+    async with _pool.acquire() as conn:
+        query = f"UPDATE videos SET {field} = $1 WHERE id = $2"
+        await conn.execute(query, value, vid)
+
+# ==================== ORDERS ====================
+async def create_order(uid, vid, price):
+    async with _pool.acquire() as conn:
+        oid = await conn.fetchval("""
+            INSERT INTO orders (user_id, video_id, price, status) 
+            VALUES ($1, $2, $3, 'awaiting_screenshot') RETURNING id
+        """, uid, vid, price)
+        return oid
+
+async def get_order(oid):
+    async with _pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT * FROM orders WHERE id = $1", oid)
+        if row:
+            return (row['id'], row['user_id'], row['video_id'], row['status'], row['screenshot_file_id'])
+        return None
+
+async def attach_screenshot(oid, file_id):
+    async with _pool.acquire() as conn:
+        await conn.execute("""
+            UPDATE orders SET screenshot_file_id = $1, status = 'pending_verification' 
+            WHERE id = $2
+        """, file_id, oid)
+
+async def approve_order(oid):
+    async with _pool.acquire() as conn:
+        await conn.execute("UPDATE orders SET status = 'approved' WHERE id = $1", oid)
+
+async def reject_order(oid):
+    async with _pool.acquire() as conn:
+        await conn.execute("UPDATE orders SET status = 'rejected' WHERE id = $1", oid)
+
+async def cancel_order(oid):
+    async with _pool.acquire() as conn:
+        await conn.execute("UPDATE orders SET status = 'cancelled' WHERE id = $1", oid)
+
+async def user_owns_video(uid, vid):
+    async with _pool.acquire() as conn:
+        res = await conn.fetchval("""
+            SELECT COUNT(*) FROM orders WHERE user_id = $1 AND video_id = $2 AND status = 'approved'
+        """, uid, vid)
+        return res > 0
+
+async def user_orders(uid):
+    async with _pool.acquire() as conn:
+        rows = await conn.fetch("""
+            SELECT id, video_id, price, status, created_at FROM orders 
+            WHERE user_id = $1 ORDER BY id DESC
+        """, uid)
+        return [(r['id'], r['video_id'], r['price'], r['status'], r['created_at']) for r in rows]
+
+# 🔥 NAYA: Earnings Stats (Today, 7 Days, 30 Days)
+async def get_earnings_stats():
+    async with _pool.acquire() as conn:
+        today_earning = await conn.fetchval(
+            "SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'approved' AND created_at >= CURRENT_DATE"
+        )
+        week_earning = await conn.fetchval(
+            "SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'approved' AND created_at >= CURRENT_DATE - INTERVAL '7 days'"
+        )
+        month_earning = await conn.fetchval(
+            "SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'approved' AND created_at >= CURRENT_DATE - INTERVAL '30 days'"
+        )
+        total_earning = await conn.fetchval(
+            "SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'approved'"
+        )
+        
+        return {
+            "today": today_earning,
+            "week": week_earning,
+            "month": month_earning,
+            "total": total_earning
+        }
+
+# ==================== SETTINGS ====================
+async def get_all_settings():
+    async with _pool.acquire() as conn:
+        rows = await conn.fetch("SELECT key, value FROM settings")
+        return {r['key']: r['value'] for r in rows}
+
+async def set_setting(key, value):
+    async with _pool.acquire() as conn:
+        await conn.execute("""
+            INSERT INTO settings (key, value) VALUES ($1, $2)
+            ON CONFLICT (key) DO UPDATE SET value = $2
+        """, key, value)
+
+# ==================== ADMINS ====================
+async def get_all_admins():
+    async with _pool.acquire() as conn:
+        rows = await conn.fetch("SELECT user_id FROM admins")
+        return [r['user_id'] for r in rows]
+
+async def add_admin(uid):
+    async with _pool.acquire() as conn:
+        await conn.execute("INSERT INTO admins (user_id) VALUES ($1) ON CONFLICT DO NOTHING", uid)
+
+async def remove_admin(uid):
+    async with _pool.acquire() as conn:
+        await conn.execute("DELETE FROM admins WHERE user_id = $1", uid)
