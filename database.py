@@ -216,18 +216,27 @@ async def user_orders(uid):
         """, uid)
         return [(r['id'], r['video_id'], r['price'], r['status'], r['created_at']) for r in rows]
 
-# 🔥 Earnings Stats (Today, 7 Days, 30 Days) - India Time (IST) ke hisaab se
+# 🔥 Earnings Stats (Today, 7 Days, 30 Days) - 100% Accurate India Time (IST)
 async def get_earnings_stats():
     async with _pool.acquire() as conn:
+        # 🔥 India ka current date nikaalo
+        today_date = await conn.fetchval("SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::date")
+        
         today_earning = await conn.fetchval(
-            "SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'approved' AND (created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::date"
+            "SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'approved' AND (created_at AT TIME ZONE 'Asia/Kolkata')::date = $1",
+            today_date
         )
+        
         week_earning = await conn.fetchval(
-            "SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'approved' AND (created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date >= (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::date - INTERVAL '7 days'"
+            "SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'approved' AND (created_at AT TIME ZONE 'Asia/Kolkata')::date >= $1::date - INTERVAL '7 days'",
+            today_date
         )
+        
         month_earning = await conn.fetchval(
-            "SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'approved' AND (created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date >= (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::date - INTERVAL '30 days'"
+            "SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'approved' AND (created_at AT TIME ZONE 'Asia/Kolkata')::date >= $1::date - INTERVAL '30 days'",
+            today_date
         )
+        
         total_earning = await conn.fetchval(
             "SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'approved'"
         )
