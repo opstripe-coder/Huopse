@@ -216,17 +216,17 @@ async def user_orders(uid):
         """, uid)
         return [(r['id'], r['video_id'], r['price'], r['status'], r['created_at']) for r in rows]
 
-# 🔥 NAYA: Earnings Stats (Today, 7 Days, 30 Days)
+# 🔥 Earnings Stats (Today, 7 Days, 30 Days) - India Time (IST) ke hisaab se
 async def get_earnings_stats():
     async with _pool.acquire() as conn:
         today_earning = await conn.fetchval(
-            "SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'approved' AND created_at >= CURRENT_DATE"
+            "SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'approved' AND (created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::date"
         )
         week_earning = await conn.fetchval(
-            "SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'approved' AND created_at >= CURRENT_DATE - INTERVAL '7 days'"
+            "SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'approved' AND (created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date >= (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::date - INTERVAL '7 days'"
         )
         month_earning = await conn.fetchval(
-            "SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'approved' AND created_at >= CURRENT_DATE - INTERVAL '30 days'"
+            "SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'approved' AND (created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date >= (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::date - INTERVAL '30 days'"
         )
         total_earning = await conn.fetchval(
             "SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'approved'"
