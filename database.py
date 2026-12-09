@@ -1,6 +1,8 @@
 import asyncpg
 import logging
 from config import DATABASE_URL
+from datetime import datetime, timedelta
+import pytz
 
 _pool = None
 
@@ -216,31 +218,39 @@ async def user_orders(uid):
         """, uid)
         return [(r['id'], r['video_id'], r['price'], r['status'], r['created_at']) for r in rows]
 
-# 🔥 Earnings Stats (Today, 7 Days, 30 Days) - 100% Accurate India Time (IST)
+# 🔥 Earnings Stats (100% Accurate India Time)
 async def get_earnings_stats():
+    ist = pytz.timezone('Asia/Kolkata')
+    now_ist = datetime.now(ist)
+    
+    today_date = now_ist.date()
+    week_date = (now_ist - timedelta(days=7)).date()
+    month_date = (now_ist - timedelta(days=30)).date()
+
     async with _pool.acquire() as conn:
-        # 🔥 India ka current date nikaalo
-        today_date = await conn.fetchval("SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::date")
+        orders = await conn.fetch("SELECT price, created_at FROM orders WHERE status = 'approved'")
         
-        today_earning = await conn.fetchval(
-            "SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'approved' AND (created_at AT TIME ZONE 'Asia/Kolkata')::date = $1",
-            today_date
-        )
-        
-        week_earning = await conn.fetchval(
-            "SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'approved' AND (created_at AT TIME ZONE 'Asia/Kolkata')::date >= $1::date - INTERVAL '7 days'",
-            today_date
-        )
-        
-        month_earning = await conn.fetchval(
-            "SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'approved' AND (created_at AT TIME ZONE 'Asia/Kolkata')::date >= $1::date - INTERVAL '30 days'",
-            today_date
-        )
-        
-        total_earning = await conn.fetchval(
-            "SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'approved'"
-        )
-        
+        today_earning = 0
+        week_earning = 0
+        month_earning = 0
+        total_earning = 0
+
+        for order in orders:
+            price = order['price']
+            created_at = order['created_at']
+            
+            if created_at:
+                # UTC se IST me convert karo
+                order_date_ist = created_at.replace(tzinfo=pytz.utc).astimezone(ist).date()
+                
+                total_earning += price
+                if order_date_ist == today_date:
+                    today_earning += price
+                if order_date_ist >= week_date:
+                    week_earning += price
+                if order_date_ist >= month_date:
+                    month_earning += price
+
         return {
             "today": today_earning,
             "week": week_earning,
